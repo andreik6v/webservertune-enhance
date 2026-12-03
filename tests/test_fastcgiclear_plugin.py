@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-Tests for the WooCommerce hooks in assets/fastcgiclear.php (the mu-plugin that
-writes cache=stale to ~/clear.cache):
+Tests for assets/fastcgiclear.php (the mu-plugin that writes cache=stale to
+~/clear.cache).
+
+WooCommerce hooks:
 
 - stock status changes, variation edits and scheduled sales always purge;
 - stock quantity changes purge only when visitors see the quantity (stock
@@ -10,6 +12,16 @@ writes cache=stale to ~/clear.cache):
   refunds) and a product save (wp-admin, REST API), where the object already
   holds the new value when the "before" hook fires;
 - the plugin's older hooks still purge.
+
+Site changes (1.3.0):
+
+- Site Editor content (templates, template parts, global styles, navigation,
+  synced patterns) purges although those post types are not viewable; other
+  non-viewable types still do not;
+- widget content options (widget_*), public taxonomy term edits and deletions,
+  media edits and Elementor's CSS regeneration purge;
+- the toolbar button is shown only to users who can manage options, checks the
+  nonce, sets the flag and redirects back with a notice; others are refused.
 
 Each case runs the real plugin in a fresh `php -n` process, with WordPress and
 WooCommerce replaced by small stubs. Skipped when `php` is not in PATH.
@@ -38,6 +50,23 @@ function do_action($tag, ...$a) {
 }
 $GLOBALS['_options'] = json_decode(getenv('WP_OPTIONS'), true) ?: [];
 function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['_options']) ? $GLOBALS['_options'][$k] : $d; }
+function wp_is_post_revision($p) { return false; }
+function wp_is_post_autosave($p) { return false; }
+function get_post_type($p) { return $p->post_type; }
+function is_post_type_viewable($t) { return in_array($t, ['post', 'page', 'product', 'attachment'], true); }
+function is_taxonomy_viewable($t) { return in_array($t, ['category', 'post_tag', 'product_cat', 'product_tag'], true); }
+function current_user_can($cap) { return getenv('CAN') === '1' && $cap === 'manage_options'; }
+function admin_url($path = '') { return 'https://example.test/wp-admin/' . $path; }
+function wp_nonce_url($url, $action) { return $url . '&_wpnonce=N-' . $action; }
+function check_admin_referer($action) { if (getenv('NONCE') !== $action) { wp_die('nonce', 403); } return 1; }
+function wp_die($msg = '', $code = 500) { echo "DIE:$code\n"; exit; }
+function wp_get_referer() { return getenv('REFERER') ?: false; }
+function add_query_arg($k, $v, $url) { return $url . (strpos($url, '?') === false ? '?' : '&') . $k . '=' . $v; }
+function wp_safe_redirect($url) { echo "REDIRECT:$url\n"; return true; }
+function get_user_locale() { return getenv('LOCALE') ?: 'en_US'; }
+function esc_html($t) { return htmlspecialchars($t, ENT_QUOTES); }
+class FakePost { public $post_type; function __construct($t) { $this->post_type = $t; } }
+class FakeAdminBar { public $nodes = []; function add_node($n) { $this->nodes[] = $n; } }
 if (getenv('WC_LOW') !== false && getenv('WC_LOW') !== '') {
     function wc_get_low_stock_amount($p) { return (int) getenv('WC_LOW'); }
 }
@@ -67,30 +96,40 @@ require getenv('PLUGIN');
 
 
 @unittest.skipUnless(PHP, "php required")
-class WooHookTests(unittest.TestCase):
+class PluginHarness(unittest.TestCase):
+    """Runs the plugin in php -n with WordPress/WooCommerce stubs."""
 
-    def run_php(self, code, options=None, low=None):
+    def run_php(self, code, options=None, low=None, env=None):
+        return self.run_php_out(code, options=options, low=low, env=env)[0]
+
+    def run_php_out(self, code, options=None, low=None, env=None):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home, True)
         script = home / "case.php"
         script.write_text(PRELUDE + code + "\n")
-        env = dict(os.environ, HOME=str(home), PLUGIN=str(PLUGIN),
-                   WP_OPTIONS=json.dumps(options or {}), WC_LOW="" if low is None else str(low))
+        run_env = dict(os.environ, HOME=str(home), PLUGIN=str(PLUGIN),
+                       WP_OPTIONS=json.dumps(options or {}), WC_LOW="" if low is None else str(low),
+                       CAN="", NONCE="", REFERER="", LOCALE="")
+        run_env.update(env or {})
         r = subprocess.run([PHP, "-n", "-d", "display_errors=stderr", "-d", "error_reporting=-1", str(script)],
-                           capture_output=True, text=True, env=env, timeout=20)
+                           capture_output=True, text=True, env=run_env, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "", r.stderr)          # no notices or warnings
         flag = home / "clear.cache"
         if flag.exists():
             self.assertEqual(flag.read_text(), "cache=stale\n")
-            return True
-        return False
+            return True, r.stdout
+        return False, r.stdout
 
     def assertPurges(self, code, **kw):
         self.assertTrue(self.run_php(code, **kw), code)
 
     def assertKeeps(self, code, **kw):
         self.assertFalse(self.run_php(code, **kw), code)
+
+
+@unittest.skipUnless(PHP, "php required")
+class WooHookTests(PluginHarness):
 
     def test_lints(self):
         r = subprocess.run([PHP, "-n", "-l", str(PLUGIN)], capture_output=True, text=True)
@@ -171,6 +210,85 @@ class WooHookTests(unittest.TestCase):
         self.assertPurges("do_action('wp_update_nav_menu', 3);")
         self.assertPurges("do_action('updated_option', 'blogname', 'a', 'b');")
         self.assertKeeps("do_action('updated_option', 'cron', [], []);")
+
+
+@unittest.skipUnless(PHP, "php required")
+class SiteChangeTests(PluginHarness):
+
+    def test_site_editor_content_purges(self):
+        for t in ("wp_template", "wp_template_part", "wp_global_styles", "wp_navigation", "wp_block"):
+            self.assertPurges(f"do_action('transition_post_status', 'publish', 'publish', new FakePost('{t}'));")
+            self.assertPurges(f"do_action('transition_post_status', 'trash', 'publish', new FakePost('{t}'));")
+            self.assertKeeps(f"do_action('transition_post_status', 'draft', 'draft', new FakePost('{t}'));")
+
+    def test_other_non_viewable_types_still_ignored(self):
+        for t in ("shop_order", "product_variation", "revision", "customize_changeset", "wp_font_face"):
+            self.assertKeeps(f"do_action('transition_post_status', 'publish', 'publish', new FakePost('{t}'));")
+        self.assertPurges("do_action('transition_post_status', 'publish', 'draft', new FakePost('post'));")
+
+    def test_widget_content_options_purge(self):
+        for o in ("widget_block", "widget_text", "widget_nav_menu", "sidebars_widgets"):
+            self.assertPurges(f"do_action('updated_option', '{o}', [], []);")
+        for o in ("cron", "_transient_x", "my_widget_settings", "woocommerce_widget_x"):
+            self.assertKeeps(f"do_action('updated_option', '{o}', [], []);")
+
+    def test_public_term_changes_purge(self):
+        for tax in ("category", "post_tag", "product_cat", "product_tag"):
+            self.assertPurges(f"do_action('edited_term', 5, 6, '{tax}', []);")
+            self.assertPurges(f"do_action('delete_term', 5, 6, '{tax}', null, []);")
+        for tax in ("nav_menu", "product_visibility", "product_type", "wp_theme"):
+            self.assertKeeps(f"do_action('edited_term', 5, 6, '{tax}', []);")
+            self.assertKeeps(f"do_action('delete_term', 5, 6, '{tax}', null, []);")
+
+    def test_media_edit_and_elementor_purge(self):
+        self.assertPurges("do_action('edit_attachment', 42);")
+        self.assertPurges("do_action('elementor/core/files/clear_cache');")
+
+    def test_toolbar_button_only_for_managers(self):
+        code = ("$bar = new FakeAdminBar(); do_action('admin_bar_menu', $bar);"
+                "echo json_encode($bar->nodes), \"\\n\";")
+        purged, out = self.run_php_out(code, env={"CAN": "1"})
+        self.assertFalse(purged)                      # showing the button clears nothing
+        nodes = json.loads(out.strip())
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["id"], "fastcgiclear-purge")
+        self.assertEqual(nodes[0]["title"], "Clear cache")
+        self.assertIn("admin-post.php?action=fastcgiclear_purge", nodes[0]["href"])
+        self.assertIn("_wpnonce=N-fastcgiclear_purge", nodes[0]["href"])
+        _, out = self.run_php_out(code, env={"CAN": "1", "LOCALE": "ro_RO"})
+        self.assertEqual(json.loads(out.strip())[0]["title"], "Golește cache-ul")
+        _, out = self.run_php_out(code)                # no manage_options
+        self.assertEqual(json.loads(out.strip()), [])
+
+    def test_button_request_purges_and_redirects_back(self):
+        code = "do_action('admin_post_fastcgiclear_purge'); echo \"NOT-REACHED\\n\";"
+        purged, out = self.run_php_out(code, env={"CAN": "1", "NONCE": "fastcgiclear_purge",
+                                                   "REFERER": "https://example.test/shop/"})
+        self.assertTrue(purged)
+        self.assertIn("REDIRECT:https://example.test/shop/?fastcgiclear_purged=1", out)
+        self.assertNotIn("NOT-REACHED", out)
+        purged, out = self.run_php_out(code, env={"CAN": "1", "NONCE": "fastcgiclear_purge"})
+        self.assertTrue(purged)
+        self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=1", out)
+
+    def test_button_request_refused_without_rights_or_nonce(self):
+        code = "do_action('admin_post_fastcgiclear_purge');"
+        purged, out = self.run_php_out(code, env={"NONCE": "fastcgiclear_purge"})
+        self.assertFalse(purged)
+        self.assertIn("DIE:403", out)
+        purged, out = self.run_php_out(code, env={"CAN": "1", "NONCE": "something_else"})
+        self.assertFalse(purged)
+        self.assertIn("DIE:403", out)
+
+    def test_notice_after_the_button(self):
+        code = "$_GET['fastcgiclear_purged'] = '1'; do_action('admin_notices');"
+        purged, out = self.run_php_out(code, env={"CAN": "1"})
+        self.assertFalse(purged)
+        self.assertIn("will be cleared within a few seconds", out)
+        _, out = self.run_php_out("do_action('admin_notices');", env={"CAN": "1"})
+        self.assertEqual(out, "")
+        _, out = self.run_php_out(code)
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

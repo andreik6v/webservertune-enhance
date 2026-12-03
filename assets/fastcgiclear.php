@@ -2,8 +2,8 @@
 
 /**
  * Plugin Name: Clear cache after update
- * Description: Clears Nginx FastCGI cache on plugin/theme/core updates, on content changes (publishing/editing posts & pages, comments) and on WooCommerce stock, variation and scheduled-sale changes.
- * Version: 1.2.0
+ * Description: Clears Nginx FastCGI cache on plugin/theme/core updates, on content changes (posts & pages, comments, categories & tags, media, widgets, Site Editor), on Elementor CSS regeneration and on WooCommerce stock, variation and scheduled-sale changes. Adds a "Clear cache" button to the toolbar for administrators.
+ * Version: 1.3.0
  * Author: rdbf
  */
 
@@ -67,8 +67,13 @@ function fastcgiclear_on_post_transition($new_status, $old_status, $post)
         return;
     }
 
+    // Site Editor content (block themes) is not a viewable post type, but
+    // templates, template parts, global styles, navigation menus and synced
+    // patterns appear on every page that uses them.
+    $site_editor_types = ['wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'wp_block'];
+
     $post_type = get_post_type($post);
-    if ($post_type && ! is_post_type_viewable($post_type)) {
+    if ($post_type && ! in_array($post_type, $site_editor_types, true) && ! is_post_type_viewable($post_type)) {
         return;
     }
 
@@ -142,7 +147,10 @@ function fastcgiclear_on_option_update($option)
         'page_for_posts',
     ];
 
-    if (in_array($option, $critical_options, true)) {
+    // Widget content lives in its own option per widget type (widget_block,
+    // widget_text, ...); sidebars_widgets only changes when widgets are
+    // added, removed or moved.
+    if (in_array($option, $critical_options, true) || 0 === strpos((string) $option, 'widget_')) {
         fastcgiclear_set_cache_stale();
     }
 }
@@ -160,6 +168,41 @@ add_action('switch_theme', 'fastcgiclear_set_cache_stale', 10, 0);
 // Plugin activation/deactivation changes
 add_action('activated_plugin', 'fastcgiclear_set_cache_stale', 10, 0);
 add_action('deactivated_plugin', 'fastcgiclear_set_cache_stale', 10, 0);
+
+/* -------------------------------------------------------------------------
+ * Categories, tags and media
+ * ---------------------------------------------------------------------- */
+
+/**
+ * A term of a public taxonomy was edited or deleted (category or product
+ * category renamed, description changed): its archive and every page that
+ * lists it change.
+ *
+ * @param int    $term_id  Term ID.
+ * @param int    $tt_id    Term taxonomy ID.
+ * @param string $taxonomy Taxonomy slug.
+ */
+function fastcgiclear_on_term_change($term_id, $tt_id, $taxonomy)
+{
+    if (function_exists('is_taxonomy_viewable') && ! is_taxonomy_viewable($taxonomy)) {
+        return;
+    }
+    fastcgiclear_set_cache_stale();
+}
+add_action('edited_term', 'fastcgiclear_on_term_change', 10, 3);
+add_action('delete_term', 'fastcgiclear_on_term_change', 10, 3);
+
+// Media details edited (alt text, caption, title). Attachments never reach
+// the "publish" status, so transition_post_status does not cover them.
+add_action('edit_attachment', 'fastcgiclear_set_cache_stale', 10, 0);
+
+/* -------------------------------------------------------------------------
+ * Page builders
+ * ---------------------------------------------------------------------- */
+
+// Elementor "Regenerate CSS & Data": cached pages would still link to the
+// CSS files Elementor has just deleted.
+add_action('elementor/core/files/clear_cache', 'fastcgiclear_set_cache_stale', 10, 0);
 
 /* -------------------------------------------------------------------------
  * WooCommerce — stock, variations, scheduled sales
@@ -269,3 +312,74 @@ add_action('woocommerce_bulk_edit_variations', 'fastcgiclear_set_cache_stale', 1
 // Scheduled sale prices starting or ending (daily wc_scheduled_sales cron)
 add_action('wc_after_products_starting_sales', 'fastcgiclear_set_cache_stale', 10, 0);
 add_action('wc_after_products_ending_sales', 'fastcgiclear_set_cache_stale', 10, 0);
+
+/* -------------------------------------------------------------------------
+ * "Clear cache" toolbar button, for users who can manage the site
+ * ---------------------------------------------------------------------- */
+
+/**
+ * Text in Romanian on Romanian sites, in English elsewhere.
+ *
+ * @param string $en English text.
+ * @param string $ro Romanian text.
+ * @return string
+ */
+function fastcgiclear_text($en, $ro)
+{
+    $locale = function_exists('get_user_locale') ? get_user_locale() : (function_exists('get_locale') ? get_locale() : '');
+    return 0 === strpos((string) $locale, 'ro') ? $ro : $en;
+}
+
+/**
+ * Add the button to the toolbar, in wp-admin and on the site.
+ *
+ * @param \WP_Admin_Bar $admin_bar The toolbar.
+ */
+function fastcgiclear_admin_bar_button($admin_bar)
+{
+    if (! is_object($admin_bar) || ! current_user_can('manage_options')) {
+        return;
+    }
+    $admin_bar->add_node([
+        'id'    => 'fastcgiclear-purge',
+        'title' => fastcgiclear_text('Clear cache', 'Golește cache-ul'),
+        'href'  => wp_nonce_url(admin_url('admin-post.php?action=fastcgiclear_purge'), 'fastcgiclear_purge'),
+        'meta'  => ['title' => fastcgiclear_text('Clear the server page cache for this site', 'Golește cache-ul de pagini de pe server pentru acest site')],
+    ]);
+}
+add_action('admin_bar_menu', 'fastcgiclear_admin_bar_button', 100, 1);
+
+/**
+ * Handle the button: check the user and the nonce, set the flag, go back.
+ */
+function fastcgiclear_handle_purge_request()
+{
+    if (! current_user_can('manage_options')) {
+        wp_die(fastcgiclear_text('You are not allowed to clear the cache.', 'Nu ai dreptul să golești cache-ul.'), 403);
+    }
+    check_admin_referer('fastcgiclear_purge');
+    fastcgiclear_set_cache_stale();
+
+    $back = wp_get_referer();
+    if (! $back) {
+        $back = admin_url();
+    }
+    wp_safe_redirect(add_query_arg('fastcgiclear_purged', '1', $back));
+    exit;
+}
+add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request', 10, 0);
+
+/**
+ * Confirm in wp-admin after the button was used. The server clears the cache
+ * within seconds of the request.
+ */
+function fastcgiclear_purge_notice()
+{
+    if (empty($_GET['fastcgiclear_purged']) || ! current_user_can('manage_options')) {
+        return;
+    }
+    echo '<div class="notice notice-success is-dismissible"><p>'
+        . esc_html(fastcgiclear_text('The page cache will be cleared within a few seconds.', 'Cache-ul de pagini va fi golit în câteva secunde.'))
+        . '</p></div>';
+}
+add_action('admin_notices', 'fastcgiclear_purge_notice', 10, 0);
