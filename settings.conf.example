@@ -24,6 +24,7 @@ quic_directives_enable    = false
 ssl_upgrade               = false
 server_hardening          = false
 cms_protection            = false
+data_dir_protection       = false
 real_ip_logging           = false
 connection_ip_logging     = false
 json_logging              = false
