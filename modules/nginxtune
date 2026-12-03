@@ -1294,9 +1294,10 @@ def apply_include_features(config, logger):
         CACHE_EXCLUDES_DIR.mkdir(parents=True, exist_ok=True)
 
     include_map = {
-        "ssl_upgrade":      f"include {OVERRIDES}/ssl.conf",
-        "server_hardening": f"include {OVERRIDES}/hardening.conf",
-        "cms_protection":   f"include {OVERRIDES}/cms.conf",
+        "ssl_upgrade":         f"include {OVERRIDES}/ssl.conf",
+        "server_hardening":    f"include {OVERRIDES}/hardening.conf",
+        "cms_protection":      f"include {OVERRIDES}/cms.conf",
+        "data_dir_protection": f"include {OVERRIDES}/data-dirs.conf",
     }
 
     expected   = [v for k, v in include_map.items() if features.get(k, False)]
