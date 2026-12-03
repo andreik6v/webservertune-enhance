@@ -35,7 +35,8 @@ function fastcgiclear_write_flag()
 
     // @: an open_basedir limited to the site's folder or a read-only home must
     // not print warnings into pages, JSON responses or redirects.
-    return false !== @file_put_contents(rtrim($home, '/') . '/clear.cache', "cache=stale\n", LOCK_EX);
+    $flag = "cache=stale\n";
+    return strlen($flag) === @file_put_contents(rtrim($home, '/') . '/clear.cache', $flag, LOCK_EX);
 }
 
 /**
@@ -150,7 +151,8 @@ function fastcgiclear_comments_show($post_id)
 
 /**
  * Whether this comment is of a kind shown on the site, on a post whose
- * comments are shown. Editor notes and WooCommerce order notes never are.
+ * comments are shown. Editor notes, their reactions and WooCommerce order
+ * notes never are.
  *
  * @param \WP_Comment $comment The comment.
  * @return bool
@@ -158,15 +160,15 @@ function fastcgiclear_comments_show($post_id)
 function fastcgiclear_comment_can_show($comment)
 {
     return is_object($comment)
-        && ! in_array($comment->comment_type ?? '', ['note', 'order_note'], true)
+        && ! in_array($comment->comment_type ?? '', ['note', 'reaction', 'order_note'], true)
         && fastcgiclear_comments_show($comment->comment_post_ID);
 }
 
 /**
- * An approved comment was added, edited or permanently deleted. Pending,
- * spam and trashed comments are not shown, so they leave the cache alone.
- * wp_insert_comment covers comments from the site's form and from the REST
- * API, which does not fire comment_post.
+ * An approved comment was added or edited. Pending, spam and trashed
+ * comments are not shown, so they leave the cache alone. wp_insert_comment
+ * covers comments from the site's form and from the REST API, which does not
+ * fire comment_post.
  *
  * @param int              $comment_id The comment ID.
  * @param \WP_Comment|null $comment    The comment, when the hook passes it.
@@ -182,10 +184,10 @@ function fastcgiclear_on_comment_change($comment_id, $comment = null)
 }
 add_action('wp_insert_comment', 'fastcgiclear_on_comment_change', 10, 2);
 add_action('edit_comment', 'fastcgiclear_on_comment_change', 10, 1);
-add_action('delete_comment', 'fastcgiclear_on_comment_change', 10, 2);
 
 /**
- * Fires on comment status changes.
+ * Fires on comment status changes: approved, unapproved, spam, trash, and
+ * permanent deletion ("delete", after the comment is gone).
  *
  * @param string      $new_status The new status.
  * @param string      $old_status The old status.
@@ -346,8 +348,14 @@ function fastcgiclear_manages_stock($product)
  */
 function fastcgiclear_stock_amount_shown($product, $qty)
 {
-    if (null === $qty || '' === $qty || ! fastcgiclear_manages_stock($product)) {
+    if (! is_numeric($qty) || (float) $qty <= 0 || ! fastcgiclear_manages_stock($product)) {
+        // none left: the page says "Out of stock" or "Available on backorder"
         return false;
+    }
+    // The Product Stock Indicator block shows "N left in stock" for products
+    // whose backorders notify the customer, whatever the display format.
+    if (method_exists($product, 'backorders_require_notification') && $product->backorders_require_notification()) {
+        return true;
     }
     $format = get_option('woocommerce_stock_format', '');
     if ('no_amount' === $format) {
@@ -388,12 +396,14 @@ function fastcgiclear_on_stock_set($product)
     $old    = $known ? $before[$id] : null;
     if ($known) {
         unset($before[$id]);
-        if ((string) $old === (string) $new) {
+        if ((string) $old === (string) $new || (is_numeric($old) && is_numeric($new) && (float) $old === (float) $new)) {
             return;
         }
     }
+    // With backorders allowed the quantity box has no limit.
     $restocked = $known && is_numeric($old) && is_numeric($new) && (float) $new > (float) $old
-        && fastcgiclear_manages_stock($product);
+        && fastcgiclear_manages_stock($product)
+        && ! (method_exists($product, 'backorders_allowed') && $product->backorders_allowed());
     $unknown   = ! $known && fastcgiclear_manages_stock($product)
         && 'no_amount' !== get_option('woocommerce_stock_format', '');
     if ($restocked || $unknown
@@ -517,7 +527,7 @@ function fastcgiclear_handle_purge_request()
 
     $back = wp_get_referer();
     if (! $back) {
-        $back = admin_url();
+        $back = fastcgiclear_admin_home();
     }
     // Notices show only in wp-admin; on the site the parameter would only
     // leave the page uncached for this URL. A failure is always shown, in
@@ -527,10 +537,24 @@ function fastcgiclear_handle_purge_request()
             wp_safe_redirect($back);
             exit;
         }
-        $back = admin_url();
+        $back = fastcgiclear_admin_home();
     }
     wp_safe_redirect(add_query_arg('fastcgiclear_purged', $written ? '1' : '0', $back));
     exit;
+}
+add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request', 10, 0);
+
+/**
+ * The wp-admin dashboard as a path (/wp-admin/). wp_safe_redirect() only
+ * accepts the site's own host, which is not the admin's when wp-admin is
+ * served from another host; a path stays on the host of this request.
+ *
+ * @return string
+ */
+function fastcgiclear_admin_home()
+{
+    $path = parse_url(admin_url(), PHP_URL_PATH);
+    return $path ? $path : admin_url();
 }
 
 /**
@@ -547,14 +571,19 @@ function fastcgiclear_is_admin_url($url)
         $bases[] = network_admin_url();
     }
     foreach ($bases as $base) {
+        $candidates = [$base];
         $path = (string) parse_url($base, PHP_URL_PATH);
-        if (0 === strpos($url, $base) || ('/' === substr($url, 0, 1) && '' !== $path && 0 === strpos($url, $path))) {
-            return true;
+        if ('' !== $path && '/' !== $path) {
+            $candidates[] = $path;
+        }
+        foreach ($candidates as $c) {
+            if (0 === strpos($url, $c) || rtrim($c, '/') === $url) {
+                return true;
+            }
         }
     }
     return false;
 }
-add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request', 10, 0);
 
 /**
  * Confirm in wp-admin after the button was used. The server clears the cache
