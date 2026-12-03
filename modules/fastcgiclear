@@ -229,16 +229,85 @@ def read_flag(uuid):
         os.close(ws)
 
 
-def write_flag_cleared(uuid):
-    """Reset clear.cache to cache=cleared, owned by the webspace user."""
+def _write_flag(uuid, data):
+    """Replace the content of clear.cache, owned by the webspace user."""
     ws = open_webspace(uuid)
     try:
         uid, gid = webspace_owner(ws)
         if uid == 0:
             raise UnsafePath(f"webspace {uuid} is owned by root")
-        write_owned(ws, FLAG_FILE, b"cache=cleared\n", uid, gid)
+        write_owned(ws, FLAG_FILE, data, uid, gid)
     finally:
         os.close(ws)
+
+
+def write_flag_cleared(uuid):
+    """Reset clear.cache to cache=cleared, owned by the webspace user."""
+    _write_flag(uuid, b"cache=cleared\n")
+
+
+def write_flag_stale(uuid):
+    """Set clear.cache back to cache=stale, owned by the webspace user."""
+    _write_flag(uuid, b"cache=stale\n")
+
+
+def clear_and_reset_flag(uuid, logger, clear=None, sleep=time.sleep, before_restore=None):
+    """Answer a cache=stale request: reset the flag, then clear the site's cache.
+
+    The flag is reset *before* the sweep. A request the site writes during the
+    sweep then stays cache=stale and its own CLOSE_WRITE schedules another
+    clear. Resetting afterwards could overwrite that request before the watcher
+    read it (the watcher reads the file when it handles the event, not when
+    the event happens). A request written between the event that scheduled this
+    clear and the reset is overwritten, but its changes are saved before it is
+    written, so this sweep removes the pages cached before them.
+
+    If the cache cannot be cleared completely, cache=stale is written back so
+    the next service start retries it. before_restore() is called just before,
+    so the caller can ignore the CLOSE_WRITE of that write and not loop.
+
+    Returns True when the cache was cleared completely.
+    """
+    clear = clear or clear_site_cache
+    try:
+        write_flag_cleared(uuid)
+        logger.debug(f"[{uuid}] Wrote cache=cleared")
+    except UnsafePath as e:
+        logger.warning(f"[{uuid}] Refusing to reset {FLAG_FILE}: {e}")
+    except Exception as e:
+        logger.error(f"[{uuid}] Failed to write cache=cleared: {e}")
+
+    for attempt in range(1, CLEAR_ATTEMPTS + 1):
+        if clear(uuid, logger):
+            return True
+        if attempt < CLEAR_ATTEMPTS:
+            sleep(CLEAR_RETRY_SECS)
+
+    logger.error(f"[{uuid}] Cache not completely cleared after {CLEAR_ATTEMPTS} attempts; "
+                 f"setting {FLAG_FILE} back to cache=stale (retried on the next flag write "
+                 "or service restart)")
+    if before_restore:
+        before_restore()
+    try:
+        write_flag_stale(uuid)
+    except UnsafePath as e:
+        logger.warning(f"[{uuid}] Refusing to restore {FLAG_FILE}: {e}")
+    except Exception as e:
+        logger.error(f"[{uuid}] Failed to write cache=stale: {e}")
+    return False
+
+
+def flag_requests_clear(uuid, content, own_restores, lock):
+    """Whether a flag read by the watcher asks for a clear: cache=stale, and not
+    the one this service wrote back after a failed clear (that one waits for
+    the next site write or a restart, so a lasting failure does not loop)."""
+    if content != "cache=stale":
+        return False
+    with lock:
+        if uuid in own_restores:
+            own_restores.discard(uuid)
+            return False
+    return True
 
 
 def find_wp_roots(ws_fd):
@@ -682,6 +751,9 @@ def watch(config, logger):
     uuid_lock       = threading.Lock()
     debounce_timers = {}
     debounce_lock   = threading.Lock()
+    # webspaces whose cache=stale was written back by _do_clear after a failure
+    own_restores    = set()
+    restores_lock   = threading.Lock()
     # mutable container so the flag watcher loop can be restarted from other functions
     watcher_proc    = [None]
 
@@ -752,27 +824,15 @@ def watch(config, logger):
     # ---------------------------------------------------------------------------
 
     def _do_clear(uuid):
-        """Clear the FastCGI cache of every domain of the webspace, then reset the
-        flag. Retried a few times because nginx keeps using the cache meanwhile;
-        the flag is only reset after a complete clear."""
+        """Reset the flag, then clear the FastCGI cache of every domain of the
+        webspace (see clear_and_reset_flag)."""
         logger.info(f"[{uuid}] Clearing FastCGI cache")
-        for attempt in range(1, CLEAR_ATTEMPTS + 1):
-            if clear_site_cache(uuid, logger):
-                break
-            if attempt < CLEAR_ATTEMPTS:
-                time.sleep(CLEAR_RETRY_SECS)
-        else:
-            logger.error(f"[{uuid}] Cache not completely cleared after {CLEAR_ATTEMPTS} attempts; "
-                         f"leaving {FLAG_FILE} as cache=stale (retried on the next flag write "
-                         "or service restart)")
-            return
-        try:
-            write_flag_cleared(uuid)
-            logger.debug(f"[{uuid}] Wrote cache=cleared")
-        except UnsafePath as e:
-            logger.warning(f"[{uuid}] Refusing to reset {FLAG_FILE}: {e}")
-        except Exception as e:
-            logger.error(f"[{uuid}] Failed to write cache=cleared: {e}")
+
+        def _mark_own_restore():
+            with restores_lock:
+                own_restores.add(uuid)
+
+        clear_and_reset_flag(uuid, logger, before_restore=_mark_own_restore)
 
     def _schedule_clear(uuid):
         """Schedule a debounced cache clear, cancelling any pending timer for the same UUID."""
@@ -845,7 +905,7 @@ def watch(config, logger):
                     continue
                 except Exception:
                     continue
-                if content != "cache=stale":
+                if not flag_requests_clear(uuid, content, own_restores, restores_lock):
                     continue
                 logger.info(f"[{uuid}] cache=stale detected")
                 _schedule_clear(uuid)
