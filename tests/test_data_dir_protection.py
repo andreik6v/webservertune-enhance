@@ -83,6 +83,11 @@ class DataDirRuleTests(unittest.TestCase):
         "/wp-content/uploads/woocommerce_uploads/2026/12/ebook.pdf",
         "/wp-content/uploads/woocommerce_uploads/", "/wp-content/uploads/wc-logs/fatal-errors-2026-12-03.log",
         "/wp-content/uploads/wc-logs/index.html", "/wp-content/uploads/wpcf7_uploads/123/cv.pdf",
+        # multisite subsites
+        "/wp-content/uploads/sites/2/woocommerce_uploads/2026/12/ebook.pdf",
+        "/wp-content/uploads/sites/14/wc-logs/fatal-errors-2026-12-03.log",
+        "/wp-content/uploads/sites/3/wpcf7_uploads/1/cv.pdf", "/wp-content/uploads/sites/2/wp-migrate-db/x.sql.gz",
+        "/wp-content/uploads/sites/2/backwpup-a1b2c3-backups/x.zip", "/wp-content/uploads/sites/2/wpvividbackups/x.zip",
         # Wordfence
         "/wp-content/wflogs/rules.php", "/wp-content/wflogs/config-synced.php", "/wp-content/wflogs/attack-data.php",
     ]
@@ -98,6 +103,8 @@ class DataDirRuleTests(unittest.TestCase):
         "/wp-content/uploads/wc-logs-guide.pdf", "/wp-content/uploads/backwpup.png",
         "/wp-content/wflogs-old.txt", "/wp-content/uploads/2026/12/wp-migrate-db.png",
         "/shop/?filter=updraft", "/wp-content/uploads/wpcf7_captcha/x.png",
+        "/wp-content/uploads/sites/2/2026/12/photo.jpg", "/wp-content/uploads/sites/x/woocommerce_uploads/a.pdf",
+        "/wp-content/uploads/sites/2/woocommerce_uploads.jpg",
         # folders intentionally left out (direct-URL downloads)
         "/wp-content/ai1wm-backups/site-20261203.wpress", "/wp-content/backups-dup-lite/x_archive.zip",
         "/wp-content/uploads/gravity_forms/1-abc/2026/12/cv.pdf",
@@ -249,6 +256,8 @@ class DataDirLiveNginxTests(unittest.TestCase):
         files = {
             "wp-content/updraft/backup-db.gz": "secret",
             "wp-content/uploads/woocommerce_uploads/ebook.pdf": "secret",
+            "wp-content/uploads/sites/2/woocommerce_uploads/ebook.pdf": "secret",
+            "wp-content/uploads/sites/2/2026/12/photo.jpg": "public",
             "blog/wp-content/wflogs/rules.php": "secret",
             "wp-content/uploads/2026/12/photo.jpg": "public",
             "wp-content/ai1wm-backups/site.wpress": "public",
@@ -308,6 +317,8 @@ class DataDirLiveNginxTests(unittest.TestCase):
             "/wp-content/uploads/%77oocommerce_uploads/ebook.pdf": 403,
             "/wp-content/uploads/2026/../woocommerce_uploads/ebook.pdf": 403,
             "/blog/wp-content/wflogs/rules.php": 403,
+            "/wp-content/uploads/sites/2/woocommerce_uploads/ebook.pdf": 403,
+            "/wp-content/uploads/sites/2/2026/12/photo.jpg": 200,
             "/fallback": 403,
             "/xaccel": 403,
             "/wp-content/uploads/2026/12/photo.jpg": 200,
