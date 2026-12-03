@@ -57,7 +57,7 @@ function fastcgiclear_set_cache_stale()
  * Whether a published post of this type shows on the site: viewable post
  * types, Site Editor content (block themes: templates, template parts,
  * global styles, navigation menus and synced patterns appear on every page
- * that uses them) and variations of a published product.
+ * that uses them), classic menu items and variations of a published product.
  *
  * @param \WP_Post $post The post.
  * @return bool
@@ -68,7 +68,7 @@ function fastcgiclear_type_shows($post)
     if (! $post_type) {
         return false;
     }
-    if (in_array($post_type, ['wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'wp_block'], true)) {
+    if (in_array($post_type, ['wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'wp_block', 'nav_menu_item'], true)) {
         return true;
     }
     if ('product_variation' === $post_type) {
@@ -161,7 +161,7 @@ function fastcgiclear_comment_can_show($comment)
 {
     return is_object($comment)
         && ! in_array($comment->comment_type ?? '', ['note', 'reaction', 'order_note'], true)
-        && fastcgiclear_comments_show($comment->comment_post_ID);
+        && fastcgiclear_comments_show($comment->comment_post_ID ?? 0);
 }
 
 /**
@@ -233,8 +233,9 @@ function fastcgiclear_on_option_update($option)
 }
 add_action('updated_option', 'fastcgiclear_on_option_update', 10, 1);
 
-// Navigation menu updates
+// Navigation menu updates and deletions
 add_action('wp_update_nav_menu', 'fastcgiclear_set_cache_stale', 10, 0);
+add_action('wp_delete_nav_menu', 'fastcgiclear_set_cache_stale', 10, 0);
 
 // Customizer changes
 add_action('customize_save_after', 'fastcgiclear_set_cache_stale', 10, 0);
@@ -401,7 +402,7 @@ function fastcgiclear_on_stock_set($product)
         }
     }
     // With backorders allowed the quantity box has no limit.
-    $restocked = $known && is_numeric($old) && is_numeric($new) && (float) $new > (float) $old
+    $restocked = $known && is_numeric($old) && is_numeric($new) && (float) $new > (float) $old && (float) $new > 0
         && fastcgiclear_manages_stock($product)
         && ! (method_exists($product, 'backorders_allowed') && $product->backorders_allowed());
     $unknown   = ! $known && fastcgiclear_manages_stock($product)
@@ -428,7 +429,8 @@ function fastcgiclear_product_shows($product_id)
 }
 
 /**
- * Prices changed by a product save that did not update the post: the REST
+ * Prices, or the stock settings behind the quantity box and the stock
+ * message, changed by a product save that did not update the post: the REST
  * API, imports and code calling $product->save(), variations saved anywhere.
  *
  * @param \WC_Product $product       The saved product or variation.
@@ -436,8 +438,11 @@ function fastcgiclear_product_shows($product_id)
  */
 function fastcgiclear_on_product_props($product, $updated_props)
 {
-    $price_props = ['regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to'];
-    if (! is_array($updated_props) || ! array_intersect($price_props, $updated_props)) {
+    $shown_props = [
+        'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to',
+        'manage_stock', 'backorders', 'low_stock_amount',
+    ];
+    if (! is_array($updated_props) || ! array_intersect($shown_props, $updated_props)) {
         return;
     }
     if (! is_object($product) || ! method_exists($product, 'get_id')) {
@@ -577,7 +582,8 @@ function fastcgiclear_is_admin_url($url)
             $candidates[] = $path;
         }
         foreach ($candidates as $c) {
-            if (0 === strpos($url, $c) || rtrim($c, '/') === $url) {
+            $bare = rtrim($c, '/');
+            if (0 === strpos($url, $c) || $bare === $url || 0 === strpos($url, $bare . '?')) {
                 return true;
             }
         }

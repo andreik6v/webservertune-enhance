@@ -228,6 +228,8 @@ class WooHookTests(PluginHarness):
         never = {"woocommerce_stock_format": "no_amount"}
         self.assertKeeps("$p = new FakeProduct(7, 2); $p->backorders = 'yes'; $p->order_changes_stock_to(8);", options=never)
         self.assertKeeps("$p = new FakeProduct(7, -2); $p->backorders = 'yes'; $p->order_changes_stock_to(-1);")
+        # still none left: no quantity box
+        self.assertKeeps("(new FakeProduct(7, -3))->order_changes_stock_to(-1);", options=never)
 
     def test_backorder_sales_below_zero_keep_the_cache(self):
         # the page says "Available on backorder" whatever the number
@@ -316,6 +318,9 @@ class WooHookTests(PluginHarness):
         self.assertKeeps(prod.format(st="publish") + hook.format(props="['stock_quantity']"))
         self.assertKeeps(prod.format(st="publish") + hook.format(props="[]"))
         self.assertKeeps(prod.format(st="draft") + hook.format(props="['regular_price']"))
+        # stock settings behind the quantity box and the stock message
+        for props in ("['backorders', 'stock_quantity']", "['manage_stock']", "['low_stock_amount']"):
+            self.assertPurges(prod.format(st="publish") + hook.format(props=props))
         var = ("new FakePost('product', '{parent}', 7); new FakePost('product_variation', '{st}', 8, 7);"
                "$p = new FakeProduct(8, 5); $p->parent = 7;")
         self.assertPurges(var.format(parent="publish", st="publish") + hook.format(props="['regular_price']"))
@@ -368,6 +373,7 @@ class WooHookTests(PluginHarness):
     def test_existing_hooks_still_purge(self):
         self.assertPurges("do_action('upgrader_process_complete', null, []);")
         self.assertPurges("do_action('wp_update_nav_menu', 3);")
+        self.assertPurges("do_action('wp_delete_nav_menu', 3);")
         self.assertPurges("do_action('updated_option', 'blogname', 'a', 'b');")
         self.assertKeeps("do_action('updated_option', 'cron', [], []);")
 
@@ -400,6 +406,9 @@ class SiteChangeTests(PluginHarness):
                       ("shop_order", "publish"), ("oembed_cache", "publish"), ("customize_changeset", "publish")):
             self.assertKeeps(delete.format(t=t, st=st, parent=0))
         self.assertPurges("new FakePost('product', 'publish', 7);" + delete.format(t="product_variation", st="publish", parent=7))
+        # classic menu items (a menu deleted with wp_delete_nav_menu() deletes them)
+        self.assertPurges(delete.format(t="nav_menu_item", st="publish", parent=0))
+        self.assertKeeps(delete.format(t="nav_menu_item", st="draft", parent=0))
         # WordPress before 5.5 passes only the ID
         self.assertPurges("new FakePost('post', 'publish', 9); do_action('delete_post', 9);")
         self.assertKeeps("new FakePost('post', 'draft', 9); do_action('delete_post', 9);")
@@ -487,6 +496,12 @@ class SiteChangeTests(PluginHarness):
         for bare in ("/wp-admin", "https://example.test/wp-admin"):
             purged, out = self.run_php_out(code, env=dict(ok, REFERER=bare))
             self.assertIn(f"REDIRECT:{bare}?fastcgiclear_purged=1", out)
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="/wp-admin?page=x"))
+        self.assertIn("REDIRECT:/wp-admin?page=x&fastcgiclear_purged=1", out)
+        # pages whose path merely starts with "wp-admin" are on the site
+        for site_page in ("/wp-admin-guide/", "https://example.test/wp-admin-guide/"):
+            purged, out = self.run_php_out(code, env=dict(ok, REFERER=site_page))
+            self.assertIn(f"REDIRECT:{site_page}\n", out)
         purged, out = self.run_php_out(code, env=dict(ok, REFERER="https://network.example.test/wp-admin/network/sites.php"))
         self.assertIn("REDIRECT:https://network.example.test/wp-admin/network/sites.php?fastcgiclear_purged=1", out)
         # a validated relative referer (_wp_http_referer)
