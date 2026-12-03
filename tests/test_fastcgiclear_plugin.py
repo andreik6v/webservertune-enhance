@@ -23,6 +23,17 @@ Site changes (1.3.0):
 - the toolbar button is shown only to users who can manage options, checks the
   nonce, sets the flag and redirects back with a notice; others are refused.
 
+Council review fixes (1.3.0):
+
+- the flag is written once, when the request ends, however many hooks fire;
+- deleting drafts, revisions, trashed or internal posts keeps the cache;
+- comments purge only when approved and shown on a published public post;
+- price changes saved without a post update (REST API, code, per-product sale
+  schedules) purge for published products and their variations;
+- WooCommerce attribute terms (pa_*) purge;
+- a flag that cannot be written (open_basedir) prints nothing and the button
+  reports the failure; the notice shows only in wp-admin.
+
 Each case runs the real plugin in a fresh `php -n` process, with WordPress and
 WooCommerce replaced by small stubs. Skipped when `php` is not in PATH.
 
@@ -52,7 +63,13 @@ $GLOBALS['_options'] = json_decode(getenv('WP_OPTIONS'), true) ?: [];
 function get_option($k, $d = false) { return array_key_exists($k, $GLOBALS['_options']) ? $GLOBALS['_options'][$k] : $d; }
 function wp_is_post_revision($p) { return false; }
 function wp_is_post_autosave($p) { return false; }
-function get_post_type($p) { return $p->post_type; }
+$GLOBALS['_posts'] = []; $GLOBALS['_comments'] = []; $GLOBALS['_get_data_calls'] = 0;
+function get_post($p) { return is_object($p) ? $p : ($GLOBALS['_posts'][$p] ?? null); }
+function get_post_type($p) { $p = get_post($p); return $p ? $p->post_type : false; }
+function get_post_status($p) { $p = get_post($p); return $p ? $p->post_status : false; }
+function get_comment($id) { return $GLOBALS['_comments'][$id] ?? null; }
+function taxonomy_is_product_attribute($t) { return 0 === strpos($t, 'pa_'); }
+function network_admin_url($path = '') { return 'https://example.test/wp-admin/network/' . $path; }
 function is_post_type_viewable($t) { return in_array($t, ['post', 'page', 'product', 'attachment'], true); }
 function is_taxonomy_viewable($t) { return in_array($t, ['category', 'post_tag', 'product_cat', 'product_tag'], true); }
 function current_user_can($cap) { return getenv('CAN') === '1' && $cap === 'manage_options'; }
@@ -65,17 +82,33 @@ function add_query_arg($k, $v, $url) { return $url . (strpos($url, '?') === fals
 function wp_safe_redirect($url) { echo "REDIRECT:$url\n"; return true; }
 function get_user_locale() { return getenv('LOCALE') ?: 'en_US'; }
 function esc_html($t) { return htmlspecialchars($t, ENT_QUOTES); }
-class FakePost { public $post_type; function __construct($t) { $this->post_type = $t; } }
+class FakePost {
+    public $ID; public $post_type; public $post_status; public $post_parent;
+    function __construct($t, $status = 'publish', $id = 0, $parent = 0) {
+        $this->ID = $id; $this->post_type = $t; $this->post_status = $status; $this->post_parent = $parent;
+        if ($id) { $GLOBALS['_posts'][$id] = $this; }
+    }
+}
+class FakeComment {
+    public $comment_ID; public $comment_post_ID; public $comment_approved;
+    function __construct($id, $post_id, $approved) {
+        $this->comment_ID = $id; $this->comment_post_ID = $post_id; $this->comment_approved = $approved;
+        $GLOBALS['_comments'][$id] = $this;
+    }
+}
 class FakeAdminBar { public $nodes = []; function add_node($n) { $this->nodes[] = $n; } }
 if (getenv('WC_LOW') !== false && getenv('WC_LOW') !== '') {
-    function wc_get_low_stock_amount($p) { return (int) getenv('WC_LOW'); }
+    // WooCommerce declares the WC_Product type
+    function wc_get_low_stock_amount(WC_Product $p) { return (int) getenv('WC_LOW'); }
 }
-class FakeProduct {
-    public $id; public $qty; public $saved; public $managed;
+class WC_Product {}
+class FakeProduct extends WC_Product {
+    public $id; public $qty; public $saved; public $managed; public $parent = 0;
     function __construct($id, $qty, $managed = true) { $this->id = $id; $this->qty = $qty; $this->saved = $qty; $this->managed = $managed; }
     function get_id() { return $this->id; }
+    function get_parent_id() { return $this->parent; }
     function get_stock_quantity() { return $this->qty; }
-    function get_data() { return ['id' => $this->id, 'stock_quantity' => $this->saved]; }
+    function get_data() { $GLOBALS['_get_data_calls']++; return ['id' => $this->id, 'stock_quantity' => $this->saved]; }
     function managing_stock() { return $this->managed; }
     // wc_update_product_stock(): before hook, database update, object updated, after hook
     function order_changes_stock_to($new, $variation = false) {
@@ -102,16 +135,24 @@ class PluginHarness(unittest.TestCase):
     def run_php(self, code, options=None, low=None, env=None):
         return self.run_php_out(code, options=options, low=low, env=env)[0]
 
-    def run_php_out(self, code, options=None, low=None, env=None):
-        home = Path(tempfile.mkdtemp())
+    def run_php_out(self, code, options=None, low=None, env=None, basedir=False):
+        """Run code after the plugin; return (flag written, stdout). With
+        basedir, PHP may only open the site folder (~/public_html) and the
+        plugin, as with an open_basedir limited to the site."""
+        home = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, home, True)
-        script = home / "case.php"
+        site = home / "public_html"
+        site.mkdir()
+        script = site / "case.php"
         script.write_text(PRELUDE + code + "\n")
         run_env = dict(os.environ, HOME=str(home), PLUGIN=str(PLUGIN),
                        WP_OPTIONS=json.dumps(options or {}), WC_LOW="" if low is None else str(low),
                        CAN="", NONCE="", REFERER="", LOCALE="")
         run_env.update(env or {})
-        r = subprocess.run([PHP, "-n", "-d", "display_errors=stderr", "-d", "error_reporting=-1", str(script)],
+        ini = ["-d", "display_errors=stderr", "-d", "error_reporting=-1"]
+        if basedir:
+            ini += ["-d", f"open_basedir={site}{os.pathsep}{PLUGIN.parent.resolve()}"]
+        r = subprocess.run([PHP, "-n", *ini, str(script)],
                            capture_output=True, text=True, env=run_env, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "", r.stderr)          # no notices or warnings
@@ -190,9 +231,42 @@ class WooHookTests(PluginHarness):
         self.assertKeeps("$p = new FakeProduct(7, 5, false); $p->order_changes_stock_to(4);")
 
     def test_after_hook_without_before_hook(self):
+        # WooCommerce before 4.9: the quantity before the change is unknown and
+        # may have been at the low-stock threshold
         self.assertPurges("do_action('woocommerce_product_set_stock', new FakeProduct(7, 4));")
         opt = {"woocommerce_stock_format": "low_amount"}
-        self.assertKeeps("do_action('woocommerce_product_set_stock', new FakeProduct(7, 40));", options=opt, low=2)
+        self.assertPurges("do_action('woocommerce_product_set_stock', new FakeProduct(7, 40));", options=opt, low=2)
+        self.assertKeeps("do_action('woocommerce_product_set_stock', new FakeProduct(7, null, false));", options=opt, low=2)
+        never = {"woocommerce_stock_format": "no_amount"}
+        self.assertKeeps("do_action('woocommerce_product_set_stock', new FakeProduct(7, 4));", options=never)
+
+    def test_never_shown_skips_reading_product_data(self):
+        code = ("(new FakeProduct(7, 5))->order_changes_stock_to(4);"
+                "echo $GLOBALS['_get_data_calls'], \"\\n\";")
+        _, out = self.run_php_out(code, options={"woocommerce_stock_format": "no_amount"})
+        self.assertEqual(out.strip(), "0")
+        _, out = self.run_php_out(code)
+        self.assertEqual(out.strip(), "1")
+
+    def test_low_threshold_for_objects_that_are_not_wc_products(self):
+        opt = {"woocommerce_stock_format": "low_amount", "woocommerce_notify_low_stock_amount": 5}
+        cls = ("$p = new class { public $q = 3; function get_id() { return 7; }"
+               " function get_stock_quantity() { return $this->q; } };")
+        # wc_get_low_stock_amount() only takes a WC_Product: the store option is used
+        self.assertPurges(cls + "do_action('woocommerce_product_before_set_stock', $p); $p->q = 2;"
+                          "do_action('woocommerce_product_set_stock', $p);", options=opt, low=1)
+
+    def test_price_changes_saved_without_a_post_update(self):
+        hook = "do_action('woocommerce_product_object_updated_props', $p, {props});"
+        prod = "new FakePost('product', '{st}', 7); $p = new FakeProduct(7, 5);"
+        for props in ("['regular_price']", "['sale_price', 'price']", "['date_on_sale_from']", "['price']"):
+            self.assertPurges(prod.format(st="publish") + hook.format(props=props))
+        self.assertKeeps(prod.format(st="publish") + hook.format(props="['stock_quantity']"))
+        self.assertKeeps(prod.format(st="publish") + hook.format(props="[]"))
+        self.assertKeeps(prod.format(st="draft") + hook.format(props="['regular_price']"))
+        var = "new FakePost('product', '{st}', 7); $p = new FakeProduct(8, 5); $p->parent = 7;"
+        self.assertPurges(var.format(st="publish") + hook.format(props="['regular_price']"))
+        self.assertKeeps(var.format(st="draft") + hook.format(props="['regular_price']"))
 
     def test_unexpected_argument_purges(self):
         self.assertPurges("do_action('woocommerce_product_set_stock', 7);")
@@ -204,6 +278,21 @@ class WooHookTests(PluginHarness):
                 "do_action('woocommerce_product_before_set_stock', $a);"
                 "$b->order_changes_stock_to(50);")
         self.assertKeeps(code, options=opt, low=2)
+
+    def test_flag_written_once_when_the_request_ends(self):
+        # nothing is written while the request runs
+        purged, out = self.run_php_out(
+            "do_action('woocommerce_save_product_variation', 12, 0);"
+            "do_action('woocommerce_save_product_variation', 13, 1);"
+            "echo file_exists(getenv('HOME') . '/clear.cache') ? 'early' : 'deferred', \"\\n\";")
+        self.assertTrue(purged)
+        self.assertEqual(out.strip(), "deferred")
+        # one write: a shutdown function registered between two triggers runs
+        # after the plugin's only write, so the file it removes stays removed
+        self.assertKeeps(
+            "do_action('woocommerce_save_product_variation', 12, 0);"
+            "register_shutdown_function(function () { unlink(getenv('HOME') . '/clear.cache'); });"
+            "do_action('woocommerce_save_product_variation', 13, 1);")
 
     def test_existing_hooks_still_purge(self):
         self.assertPurges("do_action('upgrader_process_complete', null, []);")
@@ -226,6 +315,42 @@ class SiteChangeTests(PluginHarness):
             self.assertKeeps(f"do_action('transition_post_status', 'publish', 'publish', new FakePost('{t}'));")
         self.assertPurges("do_action('transition_post_status', 'publish', 'draft', new FakePost('post'));")
 
+    def test_variations_of_published_products(self):
+        self.assertPurges("new FakePost('product', 'publish', 7);"
+                          "do_action('transition_post_status', 'private', 'publish', new FakePost('product_variation', 'private', 8, 7));")
+        self.assertKeeps("new FakePost('product', 'draft', 7);"
+                         "do_action('transition_post_status', 'publish', 'publish', new FakePost('product_variation', 'publish', 8, 7));")
+
+    def test_permanent_deletion(self):
+        delete = "$p = new FakePost('{t}', '{st}', 9, {parent}); do_action('delete_post', 9, $p);"
+        for t, st in (("post", "publish"), ("page", "publish"), ("wp_template", "publish"), ("attachment", "inherit")):
+            self.assertPurges(delete.format(t=t, st=st, parent=0))
+        for t, st in (("post", "draft"), ("post", "auto-draft"), ("post", "trash"), ("revision", "inherit"),
+                      ("shop_order", "publish"), ("oembed_cache", "publish"), ("customize_changeset", "publish")):
+            self.assertKeeps(delete.format(t=t, st=st, parent=0))
+        self.assertPurges("new FakePost('product', 'publish', 7);" + delete.format(t="product_variation", st="publish", parent=7))
+        # WordPress before 5.5 passes only the ID
+        self.assertPurges("new FakePost('post', 'publish', 9); do_action('delete_post', 9);")
+        self.assertKeeps("new FakePost('post', 'draft', 9); do_action('delete_post', 9);")
+        self.assertKeeps("do_action('delete_post', 404);")
+
+    def test_comments_on_published_public_posts(self):
+        pub = "new FakePost('post', 'publish', 5); new FakePost('post', 'draft', 6); new FakePost('shop_order', 'wc-processing', 7);"
+        self.assertPurges(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 5]);")
+        self.assertPurges(pub + "new FakeComment(1, 5, '1'); do_action('comment_post', 1, 1);")
+        self.assertKeeps(pub + "do_action('comment_post', 1, 0, ['comment_post_ID' => 5]);")
+        self.assertKeeps(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 6]);")
+        self.assertKeeps(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 7]);")
+        self.assertPurges(pub + "new FakeComment(1, 5, '1'); do_action('edit_comment', 1, []);")
+        self.assertKeeps(pub + "new FakeComment(1, 5, '0'); do_action('edit_comment', 1, []);")
+        self.assertKeeps(pub + "new FakeComment(1, 5, 'spam'); do_action('edit_comment', 1, []);")
+        self.assertKeeps(pub + "new FakeComment(1, 7, '1'); do_action('edit_comment', 1, []);")
+        self.assertPurges(pub + "do_action('transition_comment_status', 'approved', 'unapproved', new FakeComment(1, 5, '1'));")
+        self.assertPurges(pub + "do_action('transition_comment_status', 'trash', 'approved', new FakeComment(1, 5, 'trash'));")
+        self.assertKeeps(pub + "do_action('transition_comment_status', 'spam', 'unapproved', new FakeComment(1, 5, 'spam'));")
+        # order notes
+        self.assertKeeps(pub + "do_action('transition_comment_status', 'approved', 'unapproved', new FakeComment(1, 7, '1'));")
+
     def test_widget_content_options_purge(self):
         for o in ("widget_block", "widget_text", "widget_nav_menu", "sidebars_widgets"):
             self.assertPurges(f"do_action('updated_option', '{o}', [], []);")
@@ -236,6 +361,8 @@ class SiteChangeTests(PluginHarness):
         for tax in ("category", "post_tag", "product_cat", "product_tag"):
             self.assertPurges(f"do_action('edited_term', 5, 6, '{tax}', []);")
             self.assertPurges(f"do_action('delete_term', 5, 6, '{tax}', null, []);")
+        # WooCommerce attributes are shown in product pages though not public
+        self.assertPurges("do_action('edited_term', 5, 6, 'pa_color', []);")
         for tax in ("nav_menu", "product_visibility", "product_type", "wp_theme"):
             self.assertKeeps(f"do_action('edited_term', 5, 6, '{tax}', []);")
             self.assertKeeps(f"do_action('delete_term', 5, 6, '{tax}', null, []);")
@@ -255,21 +382,36 @@ class SiteChangeTests(PluginHarness):
         self.assertEqual(nodes[0]["title"], "Clear cache")
         self.assertIn("admin-post.php?action=fastcgiclear_purge", nodes[0]["href"])
         self.assertIn("_wpnonce=N-fastcgiclear_purge", nodes[0]["href"])
-        _, out = self.run_php_out(code, env={"CAN": "1", "LOCALE": "ro_RO"})
-        self.assertEqual(json.loads(out.strip())[0]["title"], "Golește cache-ul")
+        for locale in ("ro_RO", "ro"):
+            _, out = self.run_php_out(code, env={"CAN": "1", "LOCALE": locale})
+            self.assertEqual(json.loads(out.strip())[0]["title"], "Golește cache-ul")
+        _, out = self.run_php_out(code, env={"CAN": "1", "LOCALE": "roh"})   # Romansh
+        self.assertEqual(json.loads(out.strip())[0]["title"], "Clear cache")
         _, out = self.run_php_out(code)                # no manage_options
         self.assertEqual(json.loads(out.strip()), [])
 
     def test_button_request_purges_and_redirects_back(self):
         code = "do_action('admin_post_fastcgiclear_purge'); echo \"NOT-REACHED\\n\";"
-        purged, out = self.run_php_out(code, env={"CAN": "1", "NONCE": "fastcgiclear_purge",
-                                                   "REFERER": "https://example.test/shop/"})
+        ok = {"CAN": "1", "NONCE": "fastcgiclear_purge"}
+        # on the site: back to the page, without a parameter that would bypass the cache
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="https://example.test/shop/"))
         self.assertTrue(purged)
-        self.assertIn("REDIRECT:https://example.test/shop/?fastcgiclear_purged=1", out)
+        self.assertIn("REDIRECT:https://example.test/shop/\n", out)
         self.assertNotIn("NOT-REACHED", out)
-        purged, out = self.run_php_out(code, env={"CAN": "1", "NONCE": "fastcgiclear_purge"})
+        purged, out = self.run_php_out(code, env=ok)
         self.assertTrue(purged)
         self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=1", out)
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="https://example.test/wp-admin/network/sites.php"))
+        self.assertIn("REDIRECT:https://example.test/wp-admin/network/sites.php?fastcgiclear_purged=1", out)
+
+    def test_unwritable_flag_is_silent_and_reported(self):
+        # open_basedir limited to the site folder: the warning is suppressed
+        purged, out = self.run_php_out("do_action('woocommerce_save_product_variation', 12, 0);", basedir=True)
+        self.assertFalse(purged)
+        purged, out = self.run_php_out("do_action('admin_post_fastcgiclear_purge');", basedir=True,
+                                       env={"CAN": "1", "NONCE": "fastcgiclear_purge"})
+        self.assertFalse(purged)
+        self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=0", out)
 
     def test_button_request_refused_without_rights_or_nonce(self):
         code = "do_action('admin_post_fastcgiclear_purge');"
@@ -285,6 +427,13 @@ class SiteChangeTests(PluginHarness):
         purged, out = self.run_php_out(code, env={"CAN": "1"})
         self.assertFalse(purged)
         self.assertIn("will be cleared within a few seconds", out)
+        _, out = self.run_php_out(code.replace("admin_notices", "network_admin_notices"), env={"CAN": "1"})
+        self.assertIn("will be cleared within a few seconds", out)
+        _, out = self.run_php_out(code.replace("'1'", "'0'"), env={"CAN": "1"})
+        self.assertIn("notice-error", out)
+        self.assertIn("could not be cleared", out)
+        _, out = self.run_php_out(code.replace("'1'", "'x'"), env={"CAN": "1"})
+        self.assertEqual(out, "")
         _, out = self.run_php_out("do_action('admin_notices');", env={"CAN": "1"})
         self.assertEqual(out, "")
         _, out = self.run_php_out(code)

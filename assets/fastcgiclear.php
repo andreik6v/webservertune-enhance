@@ -2,7 +2,7 @@
 
 /**
  * Plugin Name: Clear cache after update
- * Description: Clears Nginx FastCGI cache on plugin/theme/core updates, on content changes (posts & pages, comments, categories & tags, media, widgets, Site Editor), on Elementor CSS regeneration and on WooCommerce stock, variation and scheduled-sale changes. Adds a "Clear cache" button to the toolbar for administrators.
+ * Description: Clears Nginx FastCGI cache on plugin/theme/core updates, on content changes (posts & pages, comments, categories & tags, media, widgets, Site Editor), on Elementor CSS regeneration and on WooCommerce stock, price, variation and scheduled-sale changes. Adds a "Clear cache" button to the toolbar for administrators.
  * Version: 1.3.0
  * Author: rdbf
  */
@@ -13,31 +13,67 @@ if (! defined('ABSPATH') || ! function_exists('add_action')) {
 
 /**
  * Write the cache=stale flag the fastcgiclear daemon watches for.
- * Cheap and idempotent — the daemon debounces, so firing it often is fine.
+ *
+ * @return bool Whether the flag was written.
  */
-function fastcgiclear_set_cache_stale()
+function fastcgiclear_write_flag()
 {
     $home = getenv('HOME');
 
-    // Fallback to POSIX system user home directory if HOME env is not set
-    if (empty($home) && function_exists('posix_getpwuid') && function_exists('posix_getuid')) {
+    // Fall back to the system user's home directory if HOME is not set (or is
+    // "/", as some PHP-FPM and cron environments set it)
+    if ((empty($home) || '/' === $home) && function_exists('posix_getpwuid') && function_exists('posix_getuid')) {
         $user_info = posix_getpwuid(posix_getuid());
         if (! empty($user_info['dir'])) {
             $home = $user_info['dir'];
         }
     }
 
-    if (empty($home)) {
-        return;
+    if (empty($home) || '/' === $home) {
+        return false;
     }
 
-    $flag_file = rtrim($home, '/') . '/clear.cache';
+    // @: an open_basedir limited to the site's folder or a read-only home must
+    // not print warnings into pages, JSON responses or redirects.
+    return false !== @file_put_contents(rtrim($home, '/') . '/clear.cache', "cache=stale\n", LOCK_EX);
+}
 
-    // Verify directory or file is writable before writing to prevent notices
-    $dir = dirname($flag_file);
-    if (is_writable($dir) || (file_exists($flag_file) && is_writable($flag_file))) {
-        @file_put_contents($flag_file, "cache=stale\n");
+/**
+ * Ask for the cache to be cleared once this request ends. A bulk edit, an
+ * import or an order with many items fires many hooks; the flag is written
+ * once, after all of the request's changes are saved.
+ */
+function fastcgiclear_set_cache_stale()
+{
+    static $queued = false;
+    if (! $queued) {
+        $queued = true;
+        register_shutdown_function('fastcgiclear_write_flag');
     }
+}
+
+/**
+ * Whether a published post of this type shows on the site: viewable post
+ * types, Site Editor content (block themes: templates, template parts,
+ * global styles, navigation menus and synced patterns appear on every page
+ * that uses them) and variations of a published product.
+ *
+ * @param \WP_Post $post The post.
+ * @return bool
+ */
+function fastcgiclear_type_shows($post)
+{
+    $post_type = get_post_type($post);
+    if (! $post_type) {
+        return false;
+    }
+    if (in_array($post_type, ['wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'wp_block'], true)) {
+        return true;
+    }
+    if ('product_variation' === $post_type) {
+        return ! empty($post->post_parent) && 'publish' === get_post_status($post->post_parent);
+    }
+    return is_post_type_viewable($post_type);
 }
 
 /* -------------------------------------------------------------------------
@@ -51,8 +87,8 @@ add_action('upgrader_process_complete', 'fastcgiclear_set_cache_stale', 10, 0);
 
 /**
  * Fires on any post status transition (publish, update, trash, etc.).
- * Skips autosaves, revisions, auto-drafts, and non-public post types so we
- * don't purge on irrelevant background activity.
+ * Skips autosaves, revisions, auto-drafts, and post types that do not show
+ * on the site so we don't purge on irrelevant background activity.
  *
  * @param string   $new_status The new post status.
  * @param string   $old_status The old post status.
@@ -67,13 +103,7 @@ function fastcgiclear_on_post_transition($new_status, $old_status, $post)
         return;
     }
 
-    // Site Editor content (block themes) is not a viewable post type, but
-    // templates, template parts, global styles, navigation menus and synced
-    // patterns appear on every page that uses them.
-    $site_editor_types = ['wp_template', 'wp_template_part', 'wp_global_styles', 'wp_navigation', 'wp_block'];
-
-    $post_type = get_post_type($post);
-    if ($post_type && ! in_array($post_type, $site_editor_types, true) && ! is_post_type_viewable($post_type)) {
+    if (! fastcgiclear_type_shows($post)) {
         return;
     }
 
@@ -85,12 +115,45 @@ function fastcgiclear_on_post_transition($new_status, $old_status, $post)
 }
 add_action('transition_post_status', 'fastcgiclear_on_post_transition', 10, 3);
 
-// Permanent deletion of a published item.
-add_action('delete_post', 'fastcgiclear_set_cache_stale', 10, 0);
+/**
+ * Permanent deletion of a published item or of a media file. Drafts,
+ * auto-drafts (deleted daily by WordPress), revisions, trashed posts (purged
+ * when trashed) and internal post types are left alone.
+ *
+ * @param int           $post_id Post ID.
+ * @param \WP_Post|null $post    The post (WordPress 5.5+).
+ */
+function fastcgiclear_on_post_delete($post_id, $post = null)
+{
+    if (! is_object($post)) {
+        $post = get_post($post_id);
+    }
+    if (! $post) {
+        return;
+    }
+    if ('attachment' === $post->post_type
+        || ('publish' === $post->post_status && fastcgiclear_type_shows($post))) {
+        fastcgiclear_set_cache_stale();
+    }
+}
+add_action('delete_post', 'fastcgiclear_on_post_delete', 10, 2);
 
 /* -------------------------------------------------------------------------
  * Comments — new, edited, or status change (approve / spam / trash)
  * ---------------------------------------------------------------------- */
+
+/**
+ * Whether comments on this post are shown on the site: a published post of
+ * a type that shows. Order notes and comments on drafts are not.
+ *
+ * @param int $post_id The post the comment belongs to.
+ * @return bool
+ */
+function fastcgiclear_comments_show($post_id)
+{
+    $post = $post_id ? get_post($post_id) : null;
+    return $post && 'publish' === get_post_status($post) && fastcgiclear_type_shows($post);
+}
 
 /**
  * Only purge for comments that are (or are becoming) approved and therefore
@@ -98,16 +161,37 @@ add_action('delete_post', 'fastcgiclear_set_cache_stale', 10, 0);
  *
  * @param int        $comment_id       The comment ID.
  * @param int|string $comment_approved 1 if approved, 0 if not, or approval status.
+ * @param array      $commentdata      Comment data.
  */
-function fastcgiclear_on_comment_post($comment_id, $comment_approved)
+function fastcgiclear_on_comment_post($comment_id, $comment_approved, $commentdata = [])
 {
-    if (1 === $comment_approved || '1' === $comment_approved || 'approve' === $comment_approved) {
+    if (1 !== $comment_approved && '1' !== $comment_approved && 'approve' !== $comment_approved) {
+        return;
+    }
+    $post_id = is_array($commentdata) && isset($commentdata['comment_post_ID']) ? $commentdata['comment_post_ID'] : 0;
+    if (! $post_id) {
+        $comment = get_comment($comment_id);
+        $post_id = $comment ? $comment->comment_post_ID : 0;
+    }
+    if (fastcgiclear_comments_show($post_id)) {
         fastcgiclear_set_cache_stale();
     }
 }
-add_action('comment_post', 'fastcgiclear_on_comment_post', 10, 2);
+add_action('comment_post', 'fastcgiclear_on_comment_post', 10, 3);
 
-add_action('edit_comment', 'fastcgiclear_set_cache_stale', 10, 0);
+/**
+ * An approved comment was edited.
+ *
+ * @param int $comment_id The comment ID.
+ */
+function fastcgiclear_on_comment_edit($comment_id)
+{
+    $comment = get_comment($comment_id);
+    if ($comment && '1' === (string) $comment->comment_approved && fastcgiclear_comments_show($comment->comment_post_ID)) {
+        fastcgiclear_set_cache_stale();
+    }
+}
+add_action('edit_comment', 'fastcgiclear_on_comment_edit', 10, 1);
 
 /**
  * Fires on comment status changes.
@@ -118,7 +202,8 @@ add_action('edit_comment', 'fastcgiclear_set_cache_stale', 10, 0);
  */
 function fastcgiclear_on_comment_transition($new_status, $old_status, $comment)
 {
-    if ('approved' === $new_status || 'approved' === $old_status) {
+    if (('approved' === $new_status || 'approved' === $old_status)
+        && is_object($comment) && fastcgiclear_comments_show($comment->comment_post_ID)) {
         fastcgiclear_set_cache_stale();
     }
 }
@@ -176,7 +261,8 @@ add_action('deactivated_plugin', 'fastcgiclear_set_cache_stale', 10, 0);
 /**
  * A term of a public taxonomy was edited or deleted (category or product
  * category renamed, description changed): its archive and every page that
- * lists it change.
+ * lists it change. WooCommerce product attributes (pa_*) are usually not
+ * public, but their term names show in product pages and variation pickers.
  *
  * @param int    $term_id  Term ID.
  * @param int    $tt_id    Term taxonomy ID.
@@ -184,10 +270,10 @@ add_action('deactivated_plugin', 'fastcgiclear_set_cache_stale', 10, 0);
  */
 function fastcgiclear_on_term_change($term_id, $tt_id, $taxonomy)
 {
-    if (function_exists('is_taxonomy_viewable') && ! is_taxonomy_viewable($taxonomy)) {
-        return;
+    if ((function_exists('taxonomy_is_product_attribute') && taxonomy_is_product_attribute($taxonomy))
+        || ! function_exists('is_taxonomy_viewable') || is_taxonomy_viewable($taxonomy)) {
+        fastcgiclear_set_cache_stale();
     }
-    fastcgiclear_set_cache_stale();
 }
 add_action('edited_term', 'fastcgiclear_on_term_change', 10, 3);
 add_action('delete_term', 'fastcgiclear_on_term_change', 10, 3);
@@ -210,7 +296,8 @@ add_action('elementor/core/files/clear_cache', 'fastcgiclear_set_cache_stale', 1
  * Product saves from wp-admin, quick/bulk edit and CSV imports already purge
  * through transition_post_status. These cover the changes that do not go
  * through it: stock updated by orders, refunds and cancellations, variation
- * edits (variations are not a viewable post type) and scheduled sale prices.
+ * edits (variations are not a viewable post type), price changes saved
+ * without a post update (REST API, code) and scheduled sale prices.
  * ---------------------------------------------------------------------- */
 
 /**
@@ -234,6 +321,11 @@ $GLOBALS['fastcgiclear_stock_before'] = [];
  */
 function fastcgiclear_remember_stock($product)
 {
+    // Quantities never shown: nothing to compare, and get_data() loads all
+    // the product's meta on every order.
+    if ('no_amount' === get_option('woocommerce_stock_format', '')) {
+        return;
+    }
     if (! is_object($product) || ! method_exists($product, 'get_id') || ! method_exists($product, 'get_stock_quantity')) {
         return;
     }
@@ -266,7 +358,7 @@ function fastcgiclear_stock_amount_shown($product, $qty)
         return false;
     }
     if ('low_amount' === $format) {
-        $low = function_exists('wc_get_low_stock_amount')
+        $low = function_exists('wc_get_low_stock_amount') && class_exists('WC_Product') && $product instanceof WC_Product
             ? wc_get_low_stock_amount($product)
             : get_option('woocommerce_notify_low_stock_amount', 2);
         return (float) $qty <= (float) $low;
@@ -278,11 +370,16 @@ function fastcgiclear_stock_amount_shown($product, $qty)
  * Stock quantity changed. Purge only when visitors see the quantity, before
  * or after the change: with "Never show quantity" an ordinary sale leaves the
  * cache alone, and the stock status hooks above still catch "out of stock".
+ * When the quantity before the change is unknown (WooCommerce before 4.9 has
+ * no "before" hook) it may have been shown, so the cache is cleared.
  *
  * @param \WC_Product $product The product whose stock changed.
  */
 function fastcgiclear_on_stock_set($product)
 {
+    if ('no_amount' === get_option('woocommerce_stock_format', '')) {
+        return;
+    }
     if (! is_object($product) || ! method_exists($product, 'get_id') || ! method_exists($product, 'get_stock_quantity')) {
         fastcgiclear_set_cache_stale();
         return;
@@ -298,12 +395,39 @@ function fastcgiclear_on_stock_set($product)
             return;
         }
     }
-    if (fastcgiclear_stock_amount_shown($product, $new) || ($known && fastcgiclear_stock_amount_shown($product, $old))) {
+    if (fastcgiclear_stock_amount_shown($product, $new)
+        || (! $known && method_exists($product, 'managing_stock') && $product->managing_stock())
+        || ($known && fastcgiclear_stock_amount_shown($product, $old))) {
         fastcgiclear_set_cache_stale();
     }
 }
 add_action('woocommerce_product_set_stock', 'fastcgiclear_on_stock_set', 10, 1);
 add_action('woocommerce_variation_set_stock', 'fastcgiclear_on_stock_set', 10, 1);
+
+/**
+ * Prices changed by a product save that did not update the post: the REST
+ * API, imports and code calling $product->save(), variations saved anywhere,
+ * and the per-product sale schedules of newer WooCommerce versions.
+ *
+ * @param \WC_Product $product       The saved product or variation.
+ * @param string[]    $updated_props The properties that changed.
+ */
+function fastcgiclear_on_product_props($product, $updated_props)
+{
+    $price_props = ['price', 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to'];
+    if (! is_array($updated_props) || ! array_intersect($price_props, $updated_props)) {
+        return;
+    }
+    if (! is_object($product) || ! method_exists($product, 'get_id')) {
+        fastcgiclear_set_cache_stale();
+        return;
+    }
+    $id = method_exists($product, 'get_parent_id') && $product->get_parent_id() ? $product->get_parent_id() : $product->get_id();
+    if ('publish' === get_post_status($id)) {
+        fastcgiclear_set_cache_stale();
+    }
+}
+add_action('woocommerce_product_object_updated_props', 'fastcgiclear_on_product_props', 10, 2);
 
 // Variations saved from the product screen, one by one or in bulk
 add_action('woocommerce_save_product_variation', 'fastcgiclear_set_cache_stale', 10, 0);
@@ -327,7 +451,8 @@ add_action('wc_after_products_ending_sales', 'fastcgiclear_set_cache_stale', 10,
 function fastcgiclear_text($en, $ro)
 {
     $locale = function_exists('get_user_locale') ? get_user_locale() : (function_exists('get_locale') ? get_locale() : '');
-    return 0 === strpos((string) $locale, 'ro') ? $ro : $en;
+    $locale = (string) $locale;
+    return 'ro' === $locale || 0 === strpos($locale, 'ro_') ? $ro : $en;
 }
 
 /**
@@ -350,7 +475,8 @@ function fastcgiclear_admin_bar_button($admin_bar)
 add_action('admin_bar_menu', 'fastcgiclear_admin_bar_button', 100, 1);
 
 /**
- * Handle the button: check the user and the nonce, set the flag, go back.
+ * Handle the button: check the user and the nonce, write the flag now, go
+ * back. In wp-admin a notice then says whether it worked.
  */
 function fastcgiclear_handle_purge_request()
 {
@@ -358,13 +484,19 @@ function fastcgiclear_handle_purge_request()
         wp_die(fastcgiclear_text('You are not allowed to clear the cache.', 'Nu ai dreptul să golești cache-ul.'), 403);
     }
     check_admin_referer('fastcgiclear_purge');
-    fastcgiclear_set_cache_stale();
+    $written = fastcgiclear_write_flag();
 
     $back = wp_get_referer();
     if (! $back) {
         $back = admin_url();
     }
-    wp_safe_redirect(add_query_arg('fastcgiclear_purged', '1', $back));
+    // Notices show only in wp-admin; on the site the parameter would only
+    // leave the page uncached for this URL.
+    if (0 === strpos($back, admin_url())
+        || (function_exists('network_admin_url') && 0 === strpos($back, network_admin_url()))) {
+        $back = add_query_arg('fastcgiclear_purged', $written ? '1' : '0', $back);
+    }
+    wp_safe_redirect($back);
     exit;
 }
 add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request', 10, 0);
@@ -375,11 +507,18 @@ add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request',
  */
 function fastcgiclear_purge_notice()
 {
-    if (empty($_GET['fastcgiclear_purged']) || ! current_user_can('manage_options')) {
+    if (! isset($_GET['fastcgiclear_purged']) || ! current_user_can('manage_options')) {
         return;
     }
-    echo '<div class="notice notice-success is-dismissible"><p>'
-        . esc_html(fastcgiclear_text('The page cache will be cleared within a few seconds.', 'Cache-ul de pagini va fi golit în câteva secunde.'))
-        . '</p></div>';
+    if ('1' === $_GET['fastcgiclear_purged']) {
+        echo '<div class="notice notice-success is-dismissible"><p>'
+            . esc_html(fastcgiclear_text('The page cache will be cleared within a few seconds.', 'Cache-ul de pagini va fi golit în câteva secunde.'))
+            . '</p></div>';
+    } elseif ('0' === $_GET['fastcgiclear_purged']) {
+        echo '<div class="notice notice-error is-dismissible"><p>'
+            . esc_html(fastcgiclear_text('The page cache could not be cleared. Please contact support.', 'Cache-ul de pagini nu a putut fi golit. Te rugăm să contactezi suportul.'))
+            . '</p></div>';
+    }
 }
 add_action('admin_notices', 'fastcgiclear_purge_notice', 10, 0);
+add_action('network_admin_notices', 'fastcgiclear_purge_notice', 10, 0);
