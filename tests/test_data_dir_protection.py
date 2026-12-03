@@ -79,6 +79,11 @@ class DataDirRuleTests(unittest.TestCase):
         "/wp-content/uploads/wp-migrate-db/site-migrate-20261203.sql.gz",
         "/wp-content/uploads/wp-migrate-db/site-migrate-20261203.sql",
         "/wp-content/uploads/adbc_uploads/x.txt", "/wp-content/uploads/adbc_uploads_a1b2c3/logs.txt",
+        # WP All Import
+        "/wp-content/uploads/wpallimport/uploads/0123456789abcdef0123456789abcdef/customers.csv",
+        "/wp-content/uploads/wpallimport/history/12_products.xml", "/wp-content/uploads/wpallimport/",
+        "/wp-content/uploads/wpallimport", "/wp-content/uploads/sites/2/wpallimport/files/feed.xlsx",
+        "/shop/wp-content/uploads/wpallimport/logs/7.html",
         # WooCommerce, Contact Form 7
         "/wp-content/uploads/woocommerce_uploads/2026/12/ebook.pdf",
         "/wp-content/uploads/woocommerce_uploads/", "/wp-content/uploads/wc-logs/fatal-errors-2026-12-03.log",
@@ -108,6 +113,9 @@ class DataDirRuleTests(unittest.TestCase):
         # folders intentionally left out (direct-URL downloads)
         "/wp-content/ai1wm-backups/site-20261203.wpress", "/wp-content/backups-dup-lite/x_archive.zip",
         "/wp-content/uploads/gravity_forms/1-abc/2026/12/cv.pdf",
+        "/wp-content/uploads/wpallexport/exports/0123456789abcdef0123456789abcdef/reviews.xml",
+        # look-alikes for WP All Import
+        "/wp-content/uploads/wpallimport-guide.pdf", "/wp-content/uploads/2026/12/wpallimport/x.jpg",
     ]
 
     def test_blocks(self):
