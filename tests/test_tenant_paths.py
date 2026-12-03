@@ -132,6 +132,86 @@ class FastcgiclearTests(unittest.TestCase):
 
     # --- clear.cache -------------------------------------------------------
 
+    # --- answering a cache=stale request --------------------------------------
+
+    def stale_request(self):
+        fcc.ensure_flag_file(UUID)
+        fcc.write_flag_stale(UUID)
+        self.assertEqual(fcc.read_flag(UUID), "cache=stale")
+
+    def test_flag_reset_before_the_sweep(self):
+        self.stale_request()
+        seen = []
+
+        def clear(uuid, logger):
+            seen.append(fcc.read_flag(uuid))
+            return True
+        self.assertTrue(fcc.clear_and_reset_flag(UUID, LOG, clear=clear))
+        self.assertEqual(seen, ["cache=cleared"])
+        self.assertEqual(fcc.read_flag(UUID), "cache=cleared")
+        self.assertEqual((self.ws / "clear.cache").read_text(), "cache=cleared\n")
+
+    def test_request_written_during_the_sweep_is_kept(self):
+        # the site writes a new request while the cache is being emptied: it
+        # must still be there afterwards, for the watcher to schedule a clear
+        self.stale_request()
+
+        def clear(uuid, logger):
+            (self.ws / "clear.cache").write_text("cache=stale\n")
+            return True
+        self.assertTrue(fcc.clear_and_reset_flag(UUID, LOG, clear=clear))
+        self.assertEqual(fcc.read_flag(UUID), "cache=stale")
+
+    def test_failed_clear_restores_the_request(self):
+        self.stale_request()
+        attempts, sleeps, marked = [], [], []
+
+        def clear(uuid, logger):
+            attempts.append(fcc.read_flag(uuid))
+            return False
+
+        def before_restore():
+            # called before the write, so the watcher can recognise it
+            marked.append(fcc.read_flag(UUID))
+        self.assertFalse(fcc.clear_and_reset_flag(UUID, LOG, clear=clear, sleep=sleeps.append,
+                                                  before_restore=before_restore))
+        self.assertEqual(len(attempts), fcc.CLEAR_ATTEMPTS)
+        self.assertEqual(len(sleeps), fcc.CLEAR_ATTEMPTS - 1)
+        self.assertEqual(marked, ["cache=cleared"])
+        self.assertEqual(fcc.read_flag(UUID), "cache=stale")
+
+    def test_retry_succeeds_without_restoring(self):
+        self.stale_request()
+        results = iter([False, True])
+        marked = []
+        self.assertTrue(fcc.clear_and_reset_flag(UUID, LOG, clear=lambda u, l: next(results),
+                                                 sleep=lambda s: None, before_restore=lambda: marked.append(1)))
+        self.assertEqual(marked, [])
+        self.assertEqual(fcc.read_flag(UUID), "cache=cleared")
+
+    def test_unsafe_flag_is_not_written_but_the_cache_is_cleared(self):
+        (self.ws / "clear.cache").symlink_to(self.v.file)
+        give_to_tenant(self.ws)
+        cleared = []
+        self.assertTrue(fcc.clear_and_reset_flag(UUID, LOG, clear=lambda u, l: cleared.append(u) or True))
+        self.assertEqual(cleared, [UUID])
+        self.v.assert_untouched(self)
+        self.assertFalse(fcc.clear_and_reset_flag(UUID, LOG, clear=lambda u, l: False, sleep=lambda s: None))
+        self.v.assert_untouched(self)
+
+    def test_watcher_skips_only_its_own_restore(self):
+        own, lock = set(), threading.Lock()
+        self.assertTrue(fcc.flag_requests_clear(UUID, "cache=stale", own, lock))
+        self.assertFalse(fcc.flag_requests_clear(UUID, "cache=cleared", own, lock))
+        self.assertFalse(fcc.flag_requests_clear(UUID, None, own, lock))
+        own.add(UUID)
+        self.assertFalse(fcc.flag_requests_clear(UUID, "cache=stale", own, lock))   # the restore
+        self.assertTrue(fcc.flag_requests_clear(UUID, "cache=stale", own, lock))    # the next request
+        other = "99999999-2222-3333-4444-555555555555"
+        own.add(other)
+        self.assertTrue(fcc.flag_requests_clear(UUID, "cache=stale", own, lock))
+        self.assertEqual(own, {other})
+
     def test_flag_created_normally(self):
         fcc.ensure_flag_file(UUID)
         f = self.ws / "clear.cache"
