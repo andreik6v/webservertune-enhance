@@ -96,22 +96,15 @@ add_action('upgrader_process_complete', 'fastcgiclear_set_cache_stale', 10, 0);
  */
 function fastcgiclear_on_post_transition($new_status, $old_status, $post)
 {
-    if (wp_is_post_revision($post) || wp_is_post_autosave($post)) {
-        return;
-    }
-    if ('auto-draft' === $new_status && 'auto-draft' === $old_status) {
-        return;
-    }
-
-    if (! fastcgiclear_type_shows($post)) {
-        return;
-    }
-
     // Purge when something becomes (or stops being) publicly visible,
     // or when an already-published item is edited.
-    if ('publish' === $new_status || 'publish' === $old_status) {
-        fastcgiclear_set_cache_stale();
+    if ('publish' !== $new_status && 'publish' !== $old_status) {
+        return;
     }
+    if (wp_is_post_revision($post) || wp_is_post_autosave($post) || ! fastcgiclear_type_shows($post)) {
+        return;
+    }
+    fastcgiclear_set_cache_stale();
 }
 add_action('transition_post_status', 'fastcgiclear_on_post_transition', 10, 3);
 
@@ -144,7 +137,7 @@ add_action('delete_post', 'fastcgiclear_on_post_delete', 10, 2);
 
 /**
  * Whether comments on this post are shown on the site: a published post of
- * a type that shows. Order notes and comments on drafts are not.
+ * a type that shows. Comments on drafts and orders are not.
  *
  * @param int $post_id The post the comment belongs to.
  * @return bool
@@ -156,42 +149,40 @@ function fastcgiclear_comments_show($post_id)
 }
 
 /**
- * Only purge for comments that are (or are becoming) approved and therefore
- * visible on the page. Avoids purging for comments sitting in moderation/spam.
+ * Whether this comment is of a kind shown on the site, on a post whose
+ * comments are shown. Editor notes and WooCommerce order notes never are.
  *
- * @param int        $comment_id       The comment ID.
- * @param int|string $comment_approved 1 if approved, 0 if not, or approval status.
- * @param array      $commentdata      Comment data.
+ * @param \WP_Comment $comment The comment.
+ * @return bool
  */
-function fastcgiclear_on_comment_post($comment_id, $comment_approved, $commentdata = [])
+function fastcgiclear_comment_can_show($comment)
 {
-    if (1 !== $comment_approved && '1' !== $comment_approved && 'approve' !== $comment_approved) {
-        return;
-    }
-    $post_id = is_array($commentdata) && isset($commentdata['comment_post_ID']) ? $commentdata['comment_post_ID'] : 0;
-    if (! $post_id) {
-        $comment = get_comment($comment_id);
-        $post_id = $comment ? $comment->comment_post_ID : 0;
-    }
-    if (fastcgiclear_comments_show($post_id)) {
-        fastcgiclear_set_cache_stale();
-    }
+    return is_object($comment)
+        && ! in_array($comment->comment_type ?? '', ['note', 'order_note'], true)
+        && fastcgiclear_comments_show($comment->comment_post_ID);
 }
-add_action('comment_post', 'fastcgiclear_on_comment_post', 10, 3);
 
 /**
- * An approved comment was edited.
+ * An approved comment was added, edited or permanently deleted. Pending,
+ * spam and trashed comments are not shown, so they leave the cache alone.
+ * wp_insert_comment covers comments from the site's form and from the REST
+ * API, which does not fire comment_post.
  *
- * @param int $comment_id The comment ID.
+ * @param int              $comment_id The comment ID.
+ * @param \WP_Comment|null $comment    The comment, when the hook passes it.
  */
-function fastcgiclear_on_comment_edit($comment_id)
+function fastcgiclear_on_comment_change($comment_id, $comment = null)
 {
-    $comment = get_comment($comment_id);
-    if ($comment && '1' === (string) $comment->comment_approved && fastcgiclear_comments_show($comment->comment_post_ID)) {
+    if (! is_object($comment)) {
+        $comment = get_comment($comment_id);
+    }
+    if ($comment && '1' === (string) $comment->comment_approved && fastcgiclear_comment_can_show($comment)) {
         fastcgiclear_set_cache_stale();
     }
 }
-add_action('edit_comment', 'fastcgiclear_on_comment_edit', 10, 1);
+add_action('wp_insert_comment', 'fastcgiclear_on_comment_change', 10, 2);
+add_action('edit_comment', 'fastcgiclear_on_comment_change', 10, 1);
+add_action('delete_comment', 'fastcgiclear_on_comment_change', 10, 2);
 
 /**
  * Fires on comment status changes.
@@ -202,8 +193,7 @@ add_action('edit_comment', 'fastcgiclear_on_comment_edit', 10, 1);
  */
 function fastcgiclear_on_comment_transition($new_status, $old_status, $comment)
 {
-    if (('approved' === $new_status || 'approved' === $old_status)
-        && is_object($comment) && fastcgiclear_comments_show($comment->comment_post_ID)) {
+    if (('approved' === $new_status || 'approved' === $old_status) && fastcgiclear_comment_can_show($comment)) {
         fastcgiclear_set_cache_stale();
     }
 }
@@ -312,30 +302,39 @@ add_action('woocommerce_variation_set_stock_status', 'fastcgiclear_set_cache_sta
 $GLOBALS['fastcgiclear_stock_before'] = [];
 
 /**
- * Remember the quantity before it changes, so a restock that hides an
- * "Only 2 left" message is noticed. When the change comes from saving the
- * product (wp-admin, REST API) the object already holds the new value, so the
- * saved one is read from get_data(), which keeps it until the save completes.
+ * Remember the quantity before it changes, so a restock, or a sale that
+ * hides an "Only 2 left" message, is noticed. Orders and refunds
+ * (wc_update_product_stock()) fire this before touching the object, so it
+ * still holds the old value. A product save (wp-admin, REST API) has already
+ * set the new value; the saved one is then read from get_data(), which keeps
+ * it until the save completes but loads all the product's meta, so only then.
  *
  * @param \WC_Product $product The product whose stock is about to change.
  */
 function fastcgiclear_remember_stock($product)
 {
-    // Quantities never shown: nothing to compare, and get_data() loads all
-    // the product's meta on every order.
-    if ('no_amount' === get_option('woocommerce_stock_format', '')) {
-        return;
-    }
     if (! is_object($product) || ! method_exists($product, 'get_id') || ! method_exists($product, 'get_stock_quantity')) {
         return;
     }
-    $data = method_exists($product, 'get_data') ? $product->get_data() : null;
+    $pending = method_exists($product, 'get_changes') && array_key_exists('stock_quantity', (array) $product->get_changes());
+    $data    = $pending && method_exists($product, 'get_data') ? $product->get_data() : null;
     $GLOBALS['fastcgiclear_stock_before'][$product->get_id()] = (is_array($data) && array_key_exists('stock_quantity', $data))
         ? $data['stock_quantity']
         : $product->get_stock_quantity();
 }
 add_action('woocommerce_product_before_set_stock', 'fastcgiclear_remember_stock', 10, 1);
 add_action('woocommerce_variation_before_set_stock', 'fastcgiclear_remember_stock', 10, 1);
+
+/**
+ * Whether WooCommerce tracks this product's stock quantity.
+ *
+ * @param \WC_Product $product The product.
+ * @return bool
+ */
+function fastcgiclear_manages_stock($product)
+{
+    return ! method_exists($product, 'managing_stock') || $product->managing_stock();
+}
 
 /**
  * Whether the shop shows this stock quantity to visitors
@@ -347,10 +346,7 @@ add_action('woocommerce_variation_before_set_stock', 'fastcgiclear_remember_stoc
  */
 function fastcgiclear_stock_amount_shown($product, $qty)
 {
-    if (null === $qty || '' === $qty) {
-        return false;
-    }
-    if (method_exists($product, 'managing_stock') && ! $product->managing_stock()) {
+    if (null === $qty || '' === $qty || ! fastcgiclear_manages_stock($product)) {
         return false;
     }
     $format = get_option('woocommerce_stock_format', '');
@@ -367,19 +363,20 @@ function fastcgiclear_stock_amount_shown($product, $qty)
 }
 
 /**
- * Stock quantity changed. Purge only when visitors see the quantity, before
- * or after the change: with "Never show quantity" an ordinary sale leaves the
- * cache alone, and the stock status hooks above still catch "out of stock".
- * When the quantity before the change is unknown (WooCommerce before 4.9 has
- * no "before" hook) it may have been shown, so the cache is cleared.
+ * Stock quantity changed. Purge when visitors see the quantity, before or
+ * after the change, and when stock goes up: the quantity box on product
+ * pages is capped at the stock, whatever the display format, so a cached page
+ * would keep the old limit after a restock or a refund. Ordinary sales lower
+ * the stock; with "Never show quantity" they leave the cache alone (the cart
+ * refuses quantities above the stock) and the stock status hooks above still
+ * catch "out of stock". When the quantity before the change is unknown
+ * (WooCommerce before 4.9 has no "before" hook) and quantities are shown, it
+ * may have been shown, so the cache is cleared.
  *
  * @param \WC_Product $product The product whose stock changed.
  */
 function fastcgiclear_on_stock_set($product)
 {
-    if ('no_amount' === get_option('woocommerce_stock_format', '')) {
-        return;
-    }
     if (! is_object($product) || ! method_exists($product, 'get_id') || ! method_exists($product, 'get_stock_quantity')) {
         fastcgiclear_set_cache_stale();
         return;
@@ -395,8 +392,12 @@ function fastcgiclear_on_stock_set($product)
             return;
         }
     }
-    if (fastcgiclear_stock_amount_shown($product, $new)
-        || (! $known && method_exists($product, 'managing_stock') && $product->managing_stock())
+    $restocked = $known && is_numeric($old) && is_numeric($new) && (float) $new > (float) $old
+        && fastcgiclear_manages_stock($product);
+    $unknown   = ! $known && fastcgiclear_manages_stock($product)
+        && 'no_amount' !== get_option('woocommerce_stock_format', '');
+    if ($restocked || $unknown
+        || fastcgiclear_stock_amount_shown($product, $new)
         || ($known && fastcgiclear_stock_amount_shown($product, $old))) {
         fastcgiclear_set_cache_stale();
     }
@@ -405,16 +406,27 @@ add_action('woocommerce_product_set_stock', 'fastcgiclear_on_stock_set', 10, 1);
 add_action('woocommerce_variation_set_stock', 'fastcgiclear_on_stock_set', 10, 1);
 
 /**
+ * Whether this product or variation is published and shows on the site.
+ *
+ * @param int $product_id Product or variation ID.
+ * @return bool
+ */
+function fastcgiclear_product_shows($product_id)
+{
+    $post = $product_id ? get_post($product_id) : null;
+    return $post && 'publish' === $post->post_status && fastcgiclear_type_shows($post);
+}
+
+/**
  * Prices changed by a product save that did not update the post: the REST
- * API, imports and code calling $product->save(), variations saved anywhere,
- * and the per-product sale schedules of newer WooCommerce versions.
+ * API, imports and code calling $product->save(), variations saved anywhere.
  *
  * @param \WC_Product $product       The saved product or variation.
  * @param string[]    $updated_props The properties that changed.
  */
 function fastcgiclear_on_product_props($product, $updated_props)
 {
-    $price_props = ['price', 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to'];
+    $price_props = ['regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to'];
     if (! is_array($updated_props) || ! array_intersect($price_props, $updated_props)) {
         return;
     }
@@ -422,18 +434,35 @@ function fastcgiclear_on_product_props($product, $updated_props)
         fastcgiclear_set_cache_stale();
         return;
     }
-    $id = method_exists($product, 'get_parent_id') && $product->get_parent_id() ? $product->get_parent_id() : $product->get_id();
-    if ('publish' === get_post_status($id)) {
+    if (fastcgiclear_product_shows($product->get_id())) {
         fastcgiclear_set_cache_stale();
     }
 }
 add_action('woocommerce_product_object_updated_props', 'fastcgiclear_on_product_props', 10, 2);
 
+/**
+ * A product's own sale schedule started or ended (WooCommerce 10.5+, Action
+ * Scheduler). WooCommerce changes only the active price, then writes it
+ * directly to the database, so no other hook here sees it. Runs after
+ * WooCommerce's own handler; the flag is written when the request ends.
+ *
+ * @param int $product_id Product or variation ID.
+ */
+function fastcgiclear_on_product_scheduled_sale($product_id)
+{
+    if (fastcgiclear_product_shows($product_id)) {
+        fastcgiclear_set_cache_stale();
+    }
+}
+add_action('wc_product_start_scheduled_sale', 'fastcgiclear_on_product_scheduled_sale', 20, 1);
+add_action('wc_product_end_scheduled_sale', 'fastcgiclear_on_product_scheduled_sale', 20, 1);
+
 // Variations saved from the product screen, one by one or in bulk
 add_action('woocommerce_save_product_variation', 'fastcgiclear_set_cache_stale', 10, 0);
 add_action('woocommerce_bulk_edit_variations', 'fastcgiclear_set_cache_stale', 10, 0);
 
-// Scheduled sale prices starting or ending (daily wc_scheduled_sales cron)
+// Scheduled sale prices starting or ending (daily wc_scheduled_sales cron,
+// also the safety net for the per-product schedules above)
 add_action('wc_after_products_starting_sales', 'fastcgiclear_set_cache_stale', 10, 0);
 add_action('wc_after_products_ending_sales', 'fastcgiclear_set_cache_stale', 10, 0);
 
@@ -491,13 +520,39 @@ function fastcgiclear_handle_purge_request()
         $back = admin_url();
     }
     // Notices show only in wp-admin; on the site the parameter would only
-    // leave the page uncached for this URL.
-    if (0 === strpos($back, admin_url())
-        || (function_exists('network_admin_url') && 0 === strpos($back, network_admin_url()))) {
-        $back = add_query_arg('fastcgiclear_purged', $written ? '1' : '0', $back);
+    // leave the page uncached for this URL. A failure is always shown, in
+    // wp-admin if the button was used on the site.
+    if (! fastcgiclear_is_admin_url($back)) {
+        if ($written) {
+            wp_safe_redirect($back);
+            exit;
+        }
+        $back = admin_url();
     }
-    wp_safe_redirect($back);
+    wp_safe_redirect(add_query_arg('fastcgiclear_purged', $written ? '1' : '0', $back));
     exit;
+}
+
+/**
+ * Whether a URL (absolute, or a path such as /wp-admin/edit.php) is in
+ * wp-admin or the network admin.
+ *
+ * @param string $url The URL.
+ * @return bool
+ */
+function fastcgiclear_is_admin_url($url)
+{
+    $bases = [admin_url()];
+    if (function_exists('network_admin_url')) {
+        $bases[] = network_admin_url();
+    }
+    foreach ($bases as $base) {
+        $path = (string) parse_url($base, PHP_URL_PATH);
+        if (0 === strpos($url, $base) || ('/' === substr($url, 0, 1) && '' !== $path && 0 === strpos($url, $path))) {
+            return true;
+        }
+    }
+    return false;
 }
 add_action('admin_post_fastcgiclear_purge', 'fastcgiclear_handle_purge_request', 10, 0);
 
@@ -522,3 +577,17 @@ function fastcgiclear_purge_notice()
 }
 add_action('admin_notices', 'fastcgiclear_purge_notice', 10, 0);
 add_action('network_admin_notices', 'fastcgiclear_purge_notice', 10, 0);
+
+/**
+ * Remove the parameter from the address bar once the notice is shown, so a
+ * reload does not show it again.
+ *
+ * @param string[] $args Query arguments WordPress removes.
+ * @return string[]
+ */
+function fastcgiclear_removable_query_args($args)
+{
+    $args[] = 'fastcgiclear_purged';
+    return $args;
+}
+add_filter('removable_query_args', 'fastcgiclear_removable_query_args');

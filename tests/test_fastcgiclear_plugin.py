@@ -27,12 +27,18 @@ Council review fixes (1.3.0):
 
 - the flag is written once, when the request ends, however many hooks fire;
 - deleting drafts, revisions, trashed or internal posts keeps the cache;
-- comments purge only when approved and shown on a published public post;
-- price changes saved without a post update (REST API, code, per-product sale
-  schedules) purge for published products and their variations;
+- comments (from the site or the REST API, edited or permanently deleted)
+  purge only when approved and shown on a published public post; editor and
+  order notes never do;
+- price changes saved without a post update (REST API, code) and per-product
+  sale schedules (WooCommerce 10.5+) purge for published products and
+  published variations;
+- stock going up purges in every display format (the quantity box is capped
+  at the stock); get_data() is read only for a product save;
 - WooCommerce attribute terms (pa_*) purge;
 - a flag that cannot be written (open_basedir) prints nothing and the button
-  reports the failure; the notice shows only in wp-admin.
+  reports the failure (in wp-admin, also when used on the site); the notice
+  shows only in wp-admin and its parameter is removed from the address bar.
 
 Each case runs the real plugin in a fresh `php -n` process, with WordPress and
 WooCommerce replaced by small stubs. Skipped when `php` is not in PATH.
@@ -56,6 +62,11 @@ PRELUDE = r"""<?php
 define('ABSPATH', '/');
 $GLOBALS['_hooks'] = [];
 function add_action($tag, $cb, $prio = 10, $args = 1) { $GLOBALS['_hooks'][$tag][] = [$cb, $args]; }
+function add_filter($tag, $cb, $prio = 10, $args = 1) { $GLOBALS['_hooks'][$tag][] = [$cb, $args]; }
+function apply_filters($tag, $v, ...$a) {
+    foreach ($GLOBALS['_hooks'][$tag] ?? [] as [$cb, $n]) { $v = $cb(...array_slice(array_merge([$v], $a), 0, $n)); }
+    return $v;
+}
 function do_action($tag, ...$a) {
     foreach ($GLOBALS['_hooks'][$tag] ?? [] as [$cb, $n]) { $cb(...array_slice($a, 0, $n)); }
 }
@@ -69,7 +80,7 @@ function get_post_type($p) { $p = get_post($p); return $p ? $p->post_type : fals
 function get_post_status($p) { $p = get_post($p); return $p ? $p->post_status : false; }
 function get_comment($id) { return $GLOBALS['_comments'][$id] ?? null; }
 function taxonomy_is_product_attribute($t) { return 0 === strpos($t, 'pa_'); }
-function network_admin_url($path = '') { return 'https://example.test/wp-admin/network/' . $path; }
+function network_admin_url($path = '') { return 'https://network.example.test/wp-admin/network/' . $path; }
 function is_post_type_viewable($t) { return in_array($t, ['post', 'page', 'product', 'attachment'], true); }
 function is_taxonomy_viewable($t) { return in_array($t, ['category', 'post_tag', 'product_cat', 'product_tag'], true); }
 function current_user_can($cap) { return getenv('CAN') === '1' && $cap === 'manage_options'; }
@@ -90,9 +101,9 @@ class FakePost {
     }
 }
 class FakeComment {
-    public $comment_ID; public $comment_post_ID; public $comment_approved;
-    function __construct($id, $post_id, $approved) {
-        $this->comment_ID = $id; $this->comment_post_ID = $post_id; $this->comment_approved = $approved;
+    public $comment_ID; public $comment_post_ID; public $comment_approved; public $comment_type;
+    function __construct($id, $post_id, $approved, $type = 'comment') {
+        $this->comment_ID = $id; $this->comment_post_ID = $post_id; $this->comment_approved = $approved; $this->comment_type = $type;
         $GLOBALS['_comments'][$id] = $this;
     }
 }
@@ -103,12 +114,13 @@ if (getenv('WC_LOW') !== false && getenv('WC_LOW') !== '') {
 }
 class WC_Product {}
 class FakeProduct extends WC_Product {
-    public $id; public $qty; public $saved; public $managed; public $parent = 0;
+    public $id; public $qty; public $saved; public $managed; public $parent = 0; public $changes = [];
     function __construct($id, $qty, $managed = true) { $this->id = $id; $this->qty = $qty; $this->saved = $qty; $this->managed = $managed; }
     function get_id() { return $this->id; }
     function get_parent_id() { return $this->parent; }
     function get_stock_quantity() { return $this->qty; }
     function get_data() { $GLOBALS['_get_data_calls']++; return ['id' => $this->id, 'stock_quantity' => $this->saved]; }
+    function get_changes() { return $this->changes; }
     function managing_stock() { return $this->managed; }
     // wc_update_product_stock(): before hook, database update, object updated, after hook
     function order_changes_stock_to($new, $variation = false) {
@@ -118,9 +130,9 @@ class FakeProduct extends WC_Product {
     }
     // $product->set_stock_quantity($new); $product->save(): the object already holds the new value
     function save_with_stock($new) {
-        $this->qty = $new;
+        $this->qty = $new; $this->changes = ['stock_quantity' => $new];
         do_action('woocommerce_product_before_set_stock', $this);
-        $this->saved = $new;
+        $this->saved = $new; $this->changes = [];
         do_action('woocommerce_product_set_stock', $this);
     }
 }
@@ -198,7 +210,16 @@ class WooHookTests(PluginHarness):
     def test_quantity_never_shown(self):
         opt = {"woocommerce_stock_format": "no_amount"}
         self.assertKeeps("(new FakeProduct(7, 5))->order_changes_stock_to(4);", options=opt)
-        self.assertKeeps("(new FakeProduct(7, 5))->save_with_stock(50);", options=opt)
+        self.assertKeeps("(new FakeProduct(7, 5))->save_with_stock(4);", options=opt)
+
+    def test_restock_purges_in_every_format(self):
+        # the quantity box is capped at the stock even when the stock is hidden
+        for fmt in ("no_amount", "low_amount", ""):
+            opt = {"woocommerce_stock_format": fmt}
+            self.assertPurges("(new FakeProduct(7, 2))->order_changes_stock_to(8);", options=opt, low=1)
+            self.assertPurges("(new FakeProduct(7, 2))->order_changes_stock_to(8, true);", options=opt, low=1)
+            self.assertPurges("(new FakeProduct(7, 2))->save_with_stock(8);", options=opt, low=1)
+        self.assertKeeps("(new FakeProduct(7, null, false))->order_changes_stock_to(8);")
 
     def test_quantity_shown_only_when_low(self):
         opt = {"woocommerce_stock_format": "low_amount"}
@@ -207,7 +228,8 @@ class WooHookTests(PluginHarness):
         self.assertPurges("(new FakeProduct(7, 2))->order_changes_stock_to(1);", options=opt, low=2)
         # restock hides "Only 2 left in stock"
         self.assertPurges("(new FakeProduct(7, 2))->order_changes_stock_to(50);", options=opt, low=2)
-        self.assertKeeps("(new FakeProduct(7, 10))->order_changes_stock_to(50);", options=opt, low=2)
+        # a sale from 2 hides nothing new but "Only 2 left" becomes "Only 1 left"
+        self.assertKeeps("(new FakeProduct(7, 50))->order_changes_stock_to(10);", options=opt, low=2)
 
     def test_low_threshold_falls_back_to_the_store_option(self):
         opt = {"woocommerce_stock_format": "low_amount", "woocommerce_notify_low_stock_amount": 5}
@@ -220,9 +242,9 @@ class WooHookTests(PluginHarness):
 
     def test_product_save_reads_the_saved_quantity(self):
         opt = {"woocommerce_stock_format": "low_amount"}
-        # REST/admin save from 2 to 50: the object already says 50 in the before hook
-        self.assertPurges("(new FakeProduct(7, 2))->save_with_stock(50);", options=opt, low=2)
-        self.assertKeeps("(new FakeProduct(7, 10))->save_with_stock(50);", options=opt, low=2)
+        # REST/admin save from 3 to 2: the object already says 2 in the before hook
+        self.assertPurges("(new FakeProduct(7, 3))->save_with_stock(2);", options=opt, low=2)
+        self.assertKeeps("(new FakeProduct(7, 50))->save_with_stock(10);", options=opt, low=2)
         self.assertPurges("(new FakeProduct(7, 5))->save_with_stock(4);")
 
     def test_unchanged_or_unmanaged_stock_keeps_the_cache(self):
@@ -240,18 +262,20 @@ class WooHookTests(PluginHarness):
         never = {"woocommerce_stock_format": "no_amount"}
         self.assertKeeps("do_action('woocommerce_product_set_stock', new FakeProduct(7, 4));", options=never)
 
-    def test_never_shown_skips_reading_product_data(self):
-        code = ("(new FakeProduct(7, 5))->order_changes_stock_to(4);"
-                "echo $GLOBALS['_get_data_calls'], \"\\n\";")
-        _, out = self.run_php_out(code, options={"woocommerce_stock_format": "no_amount"})
-        self.assertEqual(out.strip(), "0")
-        _, out = self.run_php_out(code)
-        self.assertEqual(out.strip(), "1")
+    def test_product_data_read_only_for_a_product_save(self):
+        # get_data() loads all the product's meta; orders do not need it
+        show = "echo $GLOBALS['_get_data_calls'], \"\\n\";"
+        for fmt in ("no_amount", "low_amount", ""):
+            opt = {"woocommerce_stock_format": fmt}
+            _, out = self.run_php_out("(new FakeProduct(7, 5))->order_changes_stock_to(4);" + show, options=opt)
+            self.assertEqual(out.strip(), "0", fmt)
+            _, out = self.run_php_out("(new FakeProduct(7, 5))->save_with_stock(4);" + show, options=opt)
+            self.assertEqual(out.strip(), "1", fmt)
 
     def test_low_threshold_for_objects_that_are_not_wc_products(self):
         opt = {"woocommerce_stock_format": "low_amount", "woocommerce_notify_low_stock_amount": 5}
         cls = ("$p = new class { public $q = 3; function get_id() { return 7; }"
-               " function get_stock_quantity() { return $this->q; } };")
+               " function get_stock_quantity() { return $this->q; } function managing_stock() { return true; } };")
         # wc_get_low_stock_amount() only takes a WC_Product: the store option is used
         self.assertPurges(cls + "do_action('woocommerce_product_before_set_stock', $p); $p->q = 2;"
                           "do_action('woocommerce_product_set_stock', $p);", options=opt, low=1)
@@ -259,14 +283,26 @@ class WooHookTests(PluginHarness):
     def test_price_changes_saved_without_a_post_update(self):
         hook = "do_action('woocommerce_product_object_updated_props', $p, {props});"
         prod = "new FakePost('product', '{st}', 7); $p = new FakeProduct(7, 5);"
-        for props in ("['regular_price']", "['sale_price', 'price']", "['date_on_sale_from']", "['price']"):
+        for props in ("['regular_price']", "['sale_price']", "['date_on_sale_from']", "['date_on_sale_to', 'sku']"):
             self.assertPurges(prod.format(st="publish") + hook.format(props=props))
         self.assertKeeps(prod.format(st="publish") + hook.format(props="['stock_quantity']"))
         self.assertKeeps(prod.format(st="publish") + hook.format(props="[]"))
         self.assertKeeps(prod.format(st="draft") + hook.format(props="['regular_price']"))
-        var = "new FakePost('product', '{st}', 7); $p = new FakeProduct(8, 5); $p->parent = 7;"
-        self.assertPurges(var.format(st="publish") + hook.format(props="['regular_price']"))
-        self.assertKeeps(var.format(st="draft") + hook.format(props="['regular_price']"))
+        var = ("new FakePost('product', '{parent}', 7); new FakePost('product_variation', '{st}', 8, 7);"
+               "$p = new FakeProduct(8, 5); $p->parent = 7;")
+        self.assertPurges(var.format(parent="publish", st="publish") + hook.format(props="['regular_price']"))
+        self.assertKeeps(var.format(parent="publish", st="private") + hook.format(props="['regular_price']"))
+        self.assertKeeps(var.format(parent="draft", st="publish") + hook.format(props="['regular_price']"))
+
+    def test_per_product_scheduled_sales(self):
+        # WooCommerce 10.5+ changes only the active price and writes _price
+        # directly: updated_props stays empty, so the schedule hooks are used
+        for hook in ("wc_product_start_scheduled_sale", "wc_product_end_scheduled_sale"):
+            self.assertPurges(f"new FakePost('product', 'publish', 7); do_action('{hook}', 7);")
+            self.assertKeeps(f"new FakePost('product', 'draft', 7); do_action('{hook}', 7);")
+            self.assertPurges("new FakePost('product', 'publish', 7); new FakePost('product_variation', 'publish', 8, 7);"
+                              f"do_action('{hook}', 8);")
+            self.assertKeeps(f"do_action('{hook}', 404);")
 
     def test_unexpected_argument_purges(self):
         self.assertPurges("do_action('woocommerce_product_set_stock', 7);")
@@ -276,7 +312,7 @@ class WooHookTests(PluginHarness):
         opt = {"woocommerce_stock_format": "low_amount"}
         code = ("$a = new FakeProduct(1, 2); $b = new FakeProduct(2, 10);"
                 "do_action('woocommerce_product_before_set_stock', $a);"
-                "$b->order_changes_stock_to(50);")
+                "$b->order_changes_stock_to(9);")
         self.assertKeeps(code, options=opt, low=2)
 
     def test_flag_written_once_when_the_request_ends(self):
@@ -336,11 +372,19 @@ class SiteChangeTests(PluginHarness):
 
     def test_comments_on_published_public_posts(self):
         pub = "new FakePost('post', 'publish', 5); new FakePost('post', 'draft', 6); new FakePost('shop_order', 'wc-processing', 7);"
-        self.assertPurges(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 5]);")
-        self.assertPurges(pub + "new FakeComment(1, 5, '1'); do_action('comment_post', 1, 1);")
-        self.assertKeeps(pub + "do_action('comment_post', 1, 0, ['comment_post_ID' => 5]);")
-        self.assertKeeps(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 6]);")
-        self.assertKeeps(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 7]);")
+        # wp_insert_comment: the comment form (wp_new_comment) and the REST API
+        self.assertPurges(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 5, '1'));")
+        self.assertPurges(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 5, '1', 'review'));")
+        self.assertKeeps(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 5, '0'));")
+        self.assertKeeps(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 6, '1'));")
+        self.assertKeeps(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 7, '1', 'order_note'));")
+        self.assertKeeps(pub + "do_action('wp_insert_comment', 1, new FakeComment(1, 5, '1', 'note'));")
+        self.assertKeeps(pub + "do_action('comment_post', 1, 1, ['comment_post_ID' => 5]);")   # not hooked
+        # permanently deleted (WordPress before 4.9 passes only the ID)
+        self.assertPurges(pub + "do_action('delete_comment', 1, new FakeComment(1, 5, '1'));")
+        self.assertPurges(pub + "new FakeComment(1, 5, '1'); do_action('delete_comment', 1);")
+        self.assertKeeps(pub + "do_action('delete_comment', 1, new FakeComment(1, 5, 'trash'));")
+        self.assertKeeps(pub + "do_action('delete_comment', 1, new FakeComment(1, 5, '0'));")
         self.assertPurges(pub + "new FakeComment(1, 5, '1'); do_action('edit_comment', 1, []);")
         self.assertKeeps(pub + "new FakeComment(1, 5, '0'); do_action('edit_comment', 1, []);")
         self.assertKeeps(pub + "new FakeComment(1, 5, 'spam'); do_action('edit_comment', 1, []);")
@@ -348,8 +392,9 @@ class SiteChangeTests(PluginHarness):
         self.assertPurges(pub + "do_action('transition_comment_status', 'approved', 'unapproved', new FakeComment(1, 5, '1'));")
         self.assertPurges(pub + "do_action('transition_comment_status', 'trash', 'approved', new FakeComment(1, 5, 'trash'));")
         self.assertKeeps(pub + "do_action('transition_comment_status', 'spam', 'unapproved', new FakeComment(1, 5, 'spam'));")
-        # order notes
+        # order notes and editor notes
         self.assertKeeps(pub + "do_action('transition_comment_status', 'approved', 'unapproved', new FakeComment(1, 7, '1'));")
+        self.assertKeeps(pub + "do_action('transition_comment_status', 'approved', 'unapproved', new FakeComment(1, 5, '1', 'note'));")
 
     def test_widget_content_options_purge(self):
         for o in ("widget_block", "widget_text", "widget_nav_menu", "sidebars_widgets"):
@@ -401,8 +446,13 @@ class SiteChangeTests(PluginHarness):
         purged, out = self.run_php_out(code, env=ok)
         self.assertTrue(purged)
         self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=1", out)
-        purged, out = self.run_php_out(code, env=dict(ok, REFERER="https://example.test/wp-admin/network/sites.php"))
-        self.assertIn("REDIRECT:https://example.test/wp-admin/network/sites.php?fastcgiclear_purged=1", out)
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="https://network.example.test/wp-admin/network/sites.php"))
+        self.assertIn("REDIRECT:https://network.example.test/wp-admin/network/sites.php?fastcgiclear_purged=1", out)
+        # a validated relative referer (_wp_http_referer)
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="/wp-admin/edit.php"))
+        self.assertIn("REDIRECT:/wp-admin/edit.php?fastcgiclear_purged=1", out)
+        purged, out = self.run_php_out(code, env=dict(ok, REFERER="/shop/"))
+        self.assertIn("REDIRECT:/shop/\n", out)
 
     def test_unwritable_flag_is_silent_and_reported(self):
         # open_basedir limited to the site folder: the warning is suppressed
@@ -411,6 +461,11 @@ class SiteChangeTests(PluginHarness):
         purged, out = self.run_php_out("do_action('admin_post_fastcgiclear_purge');", basedir=True,
                                        env={"CAN": "1", "NONCE": "fastcgiclear_purge"})
         self.assertFalse(purged)
+        self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=0", out)
+        # used on the site: the failure is reported in wp-admin
+        purged, out = self.run_php_out("do_action('admin_post_fastcgiclear_purge');", basedir=True,
+                                       env={"CAN": "1", "NONCE": "fastcgiclear_purge",
+                                            "REFERER": "https://example.test/shop/"})
         self.assertIn("REDIRECT:https://example.test/wp-admin/?fastcgiclear_purged=0", out)
 
     def test_button_request_refused_without_rights_or_nonce(self):
@@ -438,6 +493,8 @@ class SiteChangeTests(PluginHarness):
         self.assertEqual(out, "")
         _, out = self.run_php_out(code)
         self.assertEqual(out, "")
+        _, out = self.run_php_out("echo json_encode(apply_filters('removable_query_args', ['updated']));")
+        self.assertEqual(json.loads(out), ["updated", "fastcgiclear_purged"])
 
 
 if __name__ == "__main__":
