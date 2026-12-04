@@ -323,10 +323,25 @@ class WooBotConfRuleTests(unittest.TestCase):
                 self.conf_text,
                 args="filter_size=s,m,l&query_type_size=or",
                 ua=chrome,
+                referer="https://shop.example.com/shop/?filter_size=s,m",
                 sec_fetch_site="same-origin",
             ),
             200,
         )
+        # Residential-proxy crawler: browser UA + Sec-Fetch-Site but no same-host Referer -> 403
+        for sfs in ("none", "same-origin", "same-site", "cross-site"):
+            for ref in ("", "https://evil.example.net/", "https://shop.example.com.evil.net/"):
+                self.assertEqual(
+                    _eval_woo_bot_conf(
+                        self.conf_text,
+                        args="filter_category=a,b,c,d",
+                        ua=chrome,
+                        referer=ref,
+                        sec_fetch_site=sfs,
+                    ),
+                    403,
+                    f"Sec-Fetch-Site: {sfs}, Referer: {ref!r}",
+                )
         # Older browser without Sec-Fetch-Site navigating on-site -> 200
         self.assertEqual(
             _eval_woo_bot_conf(
@@ -887,7 +902,8 @@ class WooBotLiveNginxTests(unittest.TestCase):
             ("https", "modern browser subdomain (same-site)", "/?add-to-cart=99", {"Host": "shop.example.com", "User-Agent": chrome, "Sec-Fetch-Site": "same-site"}, 200, "PHP skip=0"),
             ("http",  "plain HTTP shopper add-to-cart reaches 301 redirect", "/?add-to-cart=99", {"Host": "shop.example.com", "User-Agent": chrome, "Referer": "https://newsletter.example.net/"}, 301, "https://shop.example.com/?add-to-cart=99"),
             ("https", "AdsBot-Google on add-to-cart blocked by rule 2", "/?add-to-cart=99", {"Host": "shop.example.com", "User-Agent": "AdsBot-Google (+http://www.google.com/adsbot.html)"}, 403, None),
-            ("https", "guest browser 3-value OR filter allowed", "/shop/?filter_size=s,m,l&query_type_size=or", {"Host": "shop.example.com", "User-Agent": chrome, "Sec-Fetch-Site": "same-origin"}, 200, "PHP skip=0"),
+            ("https", "guest browser 3-value OR filter allowed", "/shop/?filter_size=s,m,l&query_type_size=or", {"Host": "shop.example.com", "User-Agent": chrome, "Sec-Fetch-Site": "same-origin", "Referer": "https://shop.example.com/shop/?filter_size=s,m"}, 200, "PHP skip=0"),
+            ("https", "proxy crawler 3-value filter with Sec-Fetch-Site, no Referer", "/shop/?filter_category=a,b,c,d", {"Host": "shop.example.com", "User-Agent": chrome, "Sec-Fetch-Site": "none"}, 403, None),
             ("https", "legacy browser 3-value OR filter same-host ref", "/shop/?filter_size=s,m,l&query_type_size=or", {"Host": "shop.example.com", "User-Agent": chrome, "Referer": "https://shop.example.com/shop/"}, 200, "PHP skip=0"),
             ("http",  "plain HTTP 3-value filter reaches 301 redirect", "/shop/?filter_size=s,m,l&query_type_size=or", {"Host": "shop.example.com", "User-Agent": chrome}, 301, "https://shop.example.com/shop/?filter_size=s,m,l&query_type_size=or"),
             ("https", "non-browser 3-value filter comma blocked", "/shop/?filter_color=red,blue,green", {"Host": "shop.example.com", "User-Agent": chrome}, 403, None),
