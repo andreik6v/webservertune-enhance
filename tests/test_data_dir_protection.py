@@ -95,6 +95,21 @@ class DataDirRuleTests(unittest.TestCase):
         "/wp-content/uploads/sites/2/backwpup-a1b2c3-backups/x.zip", "/wp-content/uploads/sites/2/wpvividbackups/x.zip",
         # Wordfence
         "/wp-content/wflogs/rules.php", "/wp-content/wflogs/config-synced.php", "/wp-content/wflogs/attack-data.php",
+        # WP Time Capsule, Backup Migration
+        "/wp-content/uploads/tCapsule/backups/site-backup.sql.0123456789abcdef-wptc-secret.gz",
+        "/wp-content/uploads/tCapsule/", "/wp-content/tCapsule/backups/x.sql.gz",
+        "/wp-content/uploads/sites/2/tCapsule/backups/x.sql.gz",
+        "/wp-content/backup-migration-DwJetn05xK/backups/BM_Backup_2022-09-15_15_48_38_abc.zip",
+        "/wp-content/backup-migration-DwJetn05xK/backups/latest.log", "/wp-content/backup-migration-a1b2c3",
+        # WebToffee Import Export
+        "/wp-content/webtoffee_import/temp_order_1650358158.csv",
+        "/wp-content/webtoffee_export/order-export-2026-12-01-12-45-33-abc.csv",
+        "/wp-content/webtoffee_iew_log/2_order_import_2024-07-31 07 21 55 AM.log", "/wp-content/webtoffee_import",
+        "/shop/wp-content/webtoffee_export/product_export.csv",
+        # WooCommerce product CSV exporter leftovers
+        "/wp-content/uploads/wc-product-export-8-3-2020-1583648829959.csv",
+        "/wp-content/uploads/sites/2/wc-product-export-1-1-2026-1.csv",
+        "/blog/wp-content/uploads/WC-PRODUCT-EXPORT-1-1-2026-1.CSV",
     ]
     ALLOWED = [
         "/", "/index.php", "/wp-admin/admin-ajax.php", "/wp-content/uploads/2026/12/photo.jpg",
@@ -116,6 +131,18 @@ class DataDirRuleTests(unittest.TestCase):
         "/wp-content/uploads/wpallexport/exports/0123456789abcdef0123456789abcdef/reviews.xml",
         # look-alikes for WP All Import
         "/wp-content/uploads/wpallimport-guide.pdf", "/wp-content/uploads/2026/12/wpallimport/x.jpg",
+        # MailPoet links subscriber exports directly
+        "/wp-content/uploads/wysija/temp/export-0123456789abcdef.csv",
+        "/wp-content/uploads/mailpoet/MailPoet_export_abcd.csv",
+        # plugin code and look-alikes for the new folders
+        "/wp-content/plugins/backup-backup/includes/initializer.php",
+        "/wp-content/plugins/wp-time-capsule/wp-time-capsule.php",
+        "/wp-content/plugins/product-import-export-for-woo/assets/js/x.js",
+        "/wp-content/uploads/tCapsule.png", "/wp-content/backup-migration.png",
+        "/wp-content/webtoffee_import-guide.pdf",
+        # product exports that were uploaded on purpose (month folders) or are not CSV
+        "/wp-content/uploads/2023/11/wc-product-export-21-11-2023-1700565197862.csv",
+        "/wp-content/uploads/wc-product-export-guide.pdf",
     ]
 
     def test_blocks(self):
