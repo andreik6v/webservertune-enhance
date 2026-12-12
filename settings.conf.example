@@ -30,6 +30,7 @@ connection_ip_logging     = false
 json_logging              = false
 xmlrpc_protection         = false
 xmlrpc_allow_domains      = []
+xmlrpc_jetpack_ips_only   = false
 woo_bot_protection        = false
 woo_bot_allow_domains     = []
 fastcgi_cache_inactive    = "60m"
