@@ -683,8 +683,8 @@ def apply_nginx_conf(config, logger):
     """
     Manage Custom nginxtune config sentinel blocks in nginx.conf.
     Main context block: quic_bpf on (inserted before events {}).
-    http context block: quic_gso on, quic_retry on, ssl_early_data on
-    (inserted at the top of http {}).
+    http context block: quic_gso on, quic_retry on, ssl_early_data on, and the
+    include of overrides/xmlrpc-jetpack-http.conf (inserted at the top of http {}).
     Both blocks are stripped and rebuilt on every run.
     quic_directives_enable requires http3_enable = true to be effective.
     """
@@ -694,6 +694,10 @@ def apply_nginx_conf(config, logger):
 
     features  = config.get("nginx", {}).get("features", {})
     effective = features.get("quic_directives_enable", False) and features.get("http3_enable", False)
+    jetpack   = _xmlrpc_jetpack_on(features)
+    http_lines = (["quic_gso on;", "quic_retry on;", "ssl_early_data on;"] if effective else [])
+    if jetpack:
+        http_lines.append(f"include {OVERRIDES}/xmlrpc-jetpack-http.conf;")
 
     try:
         original = NGINX_CONF.read_text()
@@ -736,13 +740,14 @@ def apply_nginx_conf(config, logger):
 
         # http context block goes at the top of http {
         if not http_inserted and s == "http {":
-            if effective:
+            if http_lines:
                 result.append(f"\t{SENTINEL_BEGIN}\n")
-                result.append("\tquic_gso on;\n")
-                result.append("\tquic_retry on;\n")
-                result.append("\tssl_early_data on;\n")
+                result.extend(f"\t{l}\n" for l in http_lines)
                 result.append(f"\t{SENTINEL_END}\n")
             http_inserted = True
+
+    if jetpack and not http_inserted:
+        logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add the Jetpack IP list")
 
     new_content = "".join(result)
 
@@ -751,8 +756,9 @@ def apply_nginx_conf(config, logger):
 
     try:
         _write(NGINX_CONF, new_content)
-        action = "enabled" if effective else "disabled"
-        logger.warning(f"apply_nginx_conf: quic directives {action} — updated nginx.conf")
+        quic    = "enabled" if effective else "disabled"
+        jp      = "enabled" if jetpack else "disabled"
+        logger.warning(f"apply_nginx_conf: quic directives {quic}, Jetpack xmlrpc IP list {jp} — updated nginx.conf")
         return True
     except Exception as e:
         logger.error(f"Failed to write nginx.conf: {e}")
@@ -984,20 +990,27 @@ def _docroot_from_conf_lines(lines):
     return None
 
 
-def _xmlrpc_block_wanted(lines, docroot=None):
+def _xmlrpc_jetpack_on(features):
+    """True if Jetpack sites get xmlrpc.php restricted to the Jetpack servers."""
+    return bool(features.get("xmlrpc_protection", False)
+                and features.get("xmlrpc_jetpack_ips_only", False))
+
+
+def _xmlrpc_site_kind(lines, docroot=None):
     """
-    True if this vhost serves WordPress and no Jetpack plugin is installed.
+    "wordpress" if this vhost serves WordPress without a Jetpack plugin,
+    "jetpack" if a Jetpack plugin is installed, None otherwise.
 
     Checks the docroot and its immediate subdirectories (WordPress installed in a
     subdirectory), like the WooCommerce detection in nginxcacheexclude. Any plugin
     directory starting with "jetpack" counts as Jetpack, since the Jetpack
-    connection still relies on xmlrpc.php. Errors default to False, so a site is
-    never blocked when it can't be inspected.
+    connection still relies on xmlrpc.php. Errors give None, so a site is never
+    restricted when it can't be inspected.
     """
     if docroot is None:
         docroot = _docroot_from_conf_lines(lines)
     if not docroot or not docroot.is_dir():
-        return False
+        return None
     candidates = [docroot]
     try:
         candidates += [d for d in docroot.iterdir() if d.is_dir() and not d.name.startswith(".")]
@@ -1011,10 +1024,15 @@ def _xmlrpc_block_wanted(lines, docroot=None):
             is_wp = True
             plugins = root / "wp-content" / "plugins"
             if plugins.is_dir() and any(p.is_dir() for p in plugins.glob("jetpack*")):
-                return False
+                return "jetpack"
         except Exception:
-            return False
-    return is_wp
+            return None
+    return "wordpress" if is_wp else None
+
+
+def _xmlrpc_block_wanted(lines, docroot=None):
+    """True if this vhost serves WordPress and no Jetpack plugin is installed."""
+    return _xmlrpc_site_kind(lines, docroot) == "wordpress"
 
 
 WWW_DIR                = Path("/var/www")
@@ -1276,6 +1294,8 @@ def apply_include_features(config, logger):
 
     The xmlrpc include is per server block: added only where WordPress is
     detected without a Jetpack plugin and the vhost is not in xmlrpc_allow_domains.
+    With xmlrpc_jetpack_ips_only, WordPress vhosts with a Jetpack plugin get the
+    xmlrpc-jetpack include instead (xmlrpc.php open to the Jetpack servers only).
     The woo-bot include is per server block: added only where WordPress with
     WooCommerce is detected under WWW_DIR and the vhost is not in woo_bot_allow_domains.
     """
@@ -1286,6 +1306,8 @@ def apply_include_features(config, logger):
     xmlrpc_on       = features.get("xmlrpc_protection", False)
     xmlrpc_allow    = _domain_allowlist(features, "xmlrpc_allow_domains", logger)
     xmlrpc_inc      = f"include {OVERRIDES}/xmlrpc.conf"
+    xmlrpc_jp_on    = _xmlrpc_jetpack_on(features)
+    xmlrpc_jp_inc   = f"include {OVERRIDES}/xmlrpc-jetpack.conf"
     woo_bot_on      = features.get("woo_bot_protection", False)
     woo_bot_allow   = _domain_allowlist(features, "woo_bot_allow_domains", logger)
     woo_bot_inc     = f"include {OVERRIDES}/woo-bot.conf"
@@ -1301,7 +1323,7 @@ def apply_include_features(config, logger):
     }
 
     expected   = [v for k, v in include_map.items() if features.get(k, False)]
-    manageable = list(include_map.values()) + [xmlrpc_inc, woo_bot_inc]
+    manageable = list(include_map.values()) + [xmlrpc_inc, xmlrpc_jp_inc, woo_bot_inc]
     managed_filenames = {Path(v).name for v in manageable}
 
     conf_files  = [f for f in _site_confs() if f.name != "default.conf"]
@@ -1343,14 +1365,17 @@ def apply_include_features(config, logger):
         def _compute_expected(blk):
             server_root = next((Path(d.args[0]) for d in blk["directives"]
                                 if d.name == "root" and d.args), None)
-            want_xmlrpc  = (xmlrpc_on and cf.stem.lower() not in xmlrpc_allow
-                            and server_root is not None
-                            and _xmlrpc_block_wanted((), docroot=server_root))
+            xmlrpc_kind  = (_xmlrpc_site_kind((), docroot=server_root)
+                            if (xmlrpc_on and cf.stem.lower() not in xmlrpc_allow
+                                and server_root is not None) else None)
+            want_xmlrpc  = xmlrpc_kind == "wordpress"
+            want_xmlrpc_jp = xmlrpc_jp_on and xmlrpc_kind == "jetpack"
             want_woo_bot = (woo_bot_on and cf.stem.lower() not in woo_bot_allow
                             and server_root is not None
                             and _woo_bot_block_wanted((), logger, docroot=server_root))
             return (expected
                     + ([xmlrpc_inc] if want_xmlrpc else [])
+                    + ([xmlrpc_jp_inc] if want_xmlrpc_jp else [])
                     + ([woo_bot_inc] if want_woo_bot else [])
                     + ([redirect_inc] if redirects_on else [])
                     + ([cacheexc_inc] if cacheexclude_on else []))
@@ -1480,6 +1505,8 @@ def apply_include_features(config, logger):
                 names = [k for k, v in include_map.items() if v in all_added]
                 if xmlrpc_inc in all_added:
                     names.append("xmlrpc_protection")
+                if xmlrpc_jp_inc in all_added:
+                    names.append("xmlrpc_jetpack_ips_only")
                 if woo_bot_inc in all_added:
                     names.append("woo_bot_protection")
                 if redirect_inc in all_added:
@@ -1491,6 +1518,8 @@ def apply_include_features(config, logger):
                 names = [k for k, v in include_map.items() if v in all_removed]
                 if xmlrpc_inc in all_removed:
                     names.append("xmlrpc_protection")
+                if xmlrpc_jp_inc in all_removed:
+                    names.append("xmlrpc_jetpack_ips_only")
                 if woo_bot_inc in all_removed:
                     names.append("woo_bot_protection")
                 if redirect_inc in all_removed:
