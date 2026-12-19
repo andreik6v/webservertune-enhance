@@ -47,8 +47,9 @@ class EnhanceAPI:
         # per-call TCP + TLS + HTTP/2 connection setup overhead
         self._client = httpx.Client(http2=True, timeout=15)
 
-        t = threading.Thread(target=self._refresh_loop, daemon=True)
-        t.start()
+        if self.is_configured():
+            t = threading.Thread(target=self._refresh_loop, daemon=True)
+            t.start()
 
     # -------------------------------------------------------------------------
     # Internal
@@ -168,7 +169,14 @@ class EnhanceAPI:
           2. an explicit walk of the org tree (MO -> all customers, recursively),
              listing each org's own websites.
         Source 2 is what reaches websites owned by resellers / nested customers.
+
+        Does nothing without API credentials: every request would fail, and the
+        retries would hold up service startup for four minutes.
         """
+        if not self.is_configured():
+            logger.info("Enhance API not configured in [api], skipping org cache build")
+            return
+
         acquired = self._build_lock.acquire(blocking=False)
         if not acquired:
             logger.debug("Org cache build already in progress, waiting")
