@@ -185,8 +185,9 @@ class XmlrpcJetpackIntegrationTests(unittest.TestCase):
         self.assertTrue(ngx.apply_nginx_conf(cfg, LOG))
         conf = ngx.NGINX_CONF.read_text()
         self.assertIn(
-            f"\t{ngx.SENTINEL_BEGIN}\n\tquic_gso on;\n\tquic_retry on;\n\tssl_early_data on;\n"
+            f"\t{ngx.SENTINEL_BEGIN}\n\tquic_gso on;\n\tquic_retry on;\n"
             f"\t{self.inc_http}\n\t{ngx.SENTINEL_END}\n", conf)
+        self.assertNotIn("ssl_early_data", conf)
         self.assertIn("quic_bpf on;", conf)
         self.assertFalse(ngx.apply_nginx_conf(cfg, LOG))
 
