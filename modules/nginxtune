@@ -6,6 +6,7 @@ Manages HTTP/3, security includes, logging, FastCGI cache and body size settings
 Called by webservertune-enhance main program.
 """
 
+import fnmatch
 import grp
 import hashlib
 import importlib.util
@@ -152,6 +153,7 @@ def _apply_cache_excludes(config, logger):
 
 SENTINEL_BEGIN = "# Custom nginxtune config"
 SENTINEL_END   = "# End custom nginxtune config"
+HTTP_CONF_HEADER = "# Managed by webservertune-enhance (nginxtune), rewritten on every run"
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +487,7 @@ def _inputs_digest(config):
 
     paths = ([MODULES_DIR / "nginxtune", MODULES_DIR / "nginxcacheexclude",
               MODULES_DIR / "nginxconf", NGINX_CONF]
+             + entries(_http_conf_path().parent, "*.conf")
              + entries(OVERRIDES, "*.conf") + entries(SITES_DIR)
              + entries(CACHE_EXCLUDES_DIR, "*.conf") + entries(REDIRECTS_DIR, "*.conf"))
     for p in paths:
@@ -571,7 +574,7 @@ def _skip_failed_inputs(digest, logger):
 
 def _create_backup(logger):
     """
-    Copy all vhost confs, nginx.conf and the cache-exclude files to a timestamped
+    Copy all vhost confs, nginx.conf, our conf.d file and the cache-exclude files to a timestamped
     backup directory, for manual recovery (a failed run is undone from its own
     record of changes). Returns the path or None on failure.
     """
@@ -582,6 +585,10 @@ def _create_backup(logger):
             shutil.copy2(f, backup_dir)
         if NGINX_CONF.exists():
             shutil.copy2(NGINX_CONF, backup_dir / NGINX_CONF.name)
+        if _http_conf_path().exists():
+            # not at the top level: the vhost confs are there
+            (backup_dir / "conf.d").mkdir(exist_ok=True)
+            shutil.copy2(_http_conf_path(), backup_dir / "conf.d")
         if CACHE_EXCLUDES_DIR.is_dir():
             ce = backup_dir / "cache-excludes"
             ce.mkdir(exist_ok=True)
@@ -679,16 +686,59 @@ def _php_indent(lines, index, fallback="                "):
 # apply_nginx_conf
 # ---------------------------------------------------------------------------
 
+def _http_conf_path():
+    """Our own http-level file, next to nginx.conf."""
+    return NGINX_CONF.parent / "conf.d" / "webservertune-enhance.conf"
+
+
+def _http_conf_loaded(directives):
+    """True if nginx.conf (parsed) includes _http_conf_path() in http {}, as the
+    one Enhance ships does with conf.d/*.conf."""
+    path = _http_conf_path()
+    if not path.parent.is_dir():
+        return False
+    for d in directives:
+        if d.name == "include" and d.ctx == ("http",) and d.args:
+            pat = NGINX_CONF.parent / d.args[0]     # an absolute pattern stays as it is
+            if pat.parent == path.parent and fnmatch.fnmatchcase(path.name, pat.name):
+                return True
+    return False
+
+
+def _http_tokens_set(directives):
+    """True if server_tokens is already set in http {}, in nginx.conf or in
+    someone else's conf.d file. nginx refuses a second one."""
+    if any(d.name == "server_tokens" and d.ctx == ("http",) for d in directives):
+        return True
+    own = _http_conf_path()
+    for f in own.parent.glob("*.conf"):
+        if f == own:
+            continue
+        try:
+            if any(d.name == "server_tokens" and d.ctx == () for d in _nginxconf().parse(f.read_text())):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def apply_nginx_conf(config, logger):
     """
-    Manage Custom nginxtune config sentinel blocks in nginx.conf.
-    Main context block: quic_bpf on (inserted before events {}).
-    http context block: quic_gso on, quic_retry on (no ssl_early_data, since
+    Manage our main and http context directives.
+    Main context: quic_bpf on, in a Custom nginxtune config sentinel block in
+    nginx.conf (inserted before events {}).
+    http context: quic_gso on, quic_retry on (no ssl_early_data, since
     TLS 1.3 0-RTT is replayable without application-level 425 handling and
     cannot be turned off per SNI vhost), server_tokens off (when
     server_hardening is on, so default_server hides the version too), and the
-    include of overrides/xmlrpc-jetpack-http.conf (inserted at the top of http {}).
-    Both blocks are stripped and rebuilt on every run.
+    include of overrides/xmlrpc-jetpack-http.conf.
+    These go in conf.d/webservertune-enhance.conf: Enhance's nginx package
+    replaces nginx.conf on every update, and without the Jetpack include the
+    vhosts use an unknown variable, so nginx would not start again. Only if
+    nginx.conf does not load conf.d do they go in a sentinel block at the top of
+    its http {}.
+    The blocks are stripped and rebuilt on every run, which also moves the http
+    block of an older version to conf.d.
     quic_directives_enable requires http3_enable = true to be effective.
     """
     if not NGINX_CONF.exists():
@@ -721,19 +771,22 @@ def apply_nginx_conf(config, logger):
         if not in_block:
             stripped.append(line)
 
+    try:
+        directives = _nginxconf().parse("".join(stripped))
+    except Exception:
+        directives = []
+    in_conf_d = _http_conf_loaded(directives)
+
     http_lines = (["quic_gso on;", "quic_retry on;"] if effective else [])
     add_server_tokens = False
-    if hardening:
-        try:
-            existing_ds = _nginxconf().parse("".join(stripped))
-            has_http_tokens = any(d.name == "server_tokens" and d.ctx == ("http",) for d in existing_ds)
-        except Exception:
-            has_http_tokens = False
-        if not has_http_tokens:
-            http_lines.append("server_tokens off;")
-            add_server_tokens = True
+    if hardening and not _http_tokens_set(directives):
+        http_lines.append("server_tokens off;")
+        add_server_tokens = True
     if jetpack:
         http_lines.append(f"include {OVERRIDES}/xmlrpc-jetpack-http.conf;")
+
+    conf_d_lines = http_lines if in_conf_d else []
+    inline_lines = [] if in_conf_d else http_lines
 
     # rebuild with sentinel blocks inserted at the correct positions
     result        = []
@@ -755,32 +808,44 @@ def apply_nginx_conf(config, logger):
 
         # http context block goes at the top of http {
         if not http_inserted and s == "http {":
-            if http_lines:
+            if inline_lines:
                 result.append(f"\t{SENTINEL_BEGIN}\n")
-                result.extend(f"\t{l}\n" for l in http_lines)
+                result.extend(f"\t{l}\n" for l in inline_lines)
                 result.append(f"\t{SENTINEL_END}\n")
             http_inserted = True
 
-    if jetpack and not http_inserted:
+    if jetpack and not in_conf_d and not http_inserted:
         logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add the Jetpack IP list")
-    if add_server_tokens and not http_inserted:
+    if add_server_tokens and not in_conf_d and not http_inserted:
         logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add server_tokens off")
 
     new_content = "".join(result)
 
-    if new_content == original:
+    http_conf    = _http_conf_path()
+    http_text    = "".join(f"{l}\n" for l in [HTTP_CONF_HEADER, *conf_d_lines]) if conf_d_lines else None
+    http_current = _read_text(http_conf)
+    if new_content == original and http_text == http_current:
         return False
 
     try:
-        _write(NGINX_CONF, new_content)
-        quic    = "enabled" if effective else "disabled"
-        tok     = "off" if add_server_tokens else "unchanged"
-        jp      = "enabled" if jetpack else "disabled"
-        logger.warning(f"apply_nginx_conf: quic directives {quic}, server_tokens {tok}, Jetpack xmlrpc IP list {jp} — updated nginx.conf")
-        return True
+        if new_content != original:
+            _write(NGINX_CONF, new_content)
+        if http_text is None:
+            if http_current is not None:
+                _unlink(http_conf)
+        elif http_text != http_current:
+            _write(http_conf, http_text)
     except Exception as e:
-        logger.error(f"Failed to write nginx.conf: {e}")
-        return False
+        # stop the run: half of the pair (server_tokens twice, or no Jetpack
+        # list) must not stay on disk
+        raise RuntimeError(f"failed to write nginx.conf or {http_conf}: {e}") from e
+
+    quic = "enabled" if effective else "disabled"
+    tok  = "off" if add_server_tokens else "unchanged"
+    jp   = "enabled" if jetpack else "disabled"
+    where = f"nginx.conf and {http_conf}" if in_conf_d else "nginx.conf"
+    logger.warning(f"apply_nginx_conf: quic directives {quic}, server_tokens {tok}, Jetpack xmlrpc IP list {jp} — updated {where}")
+    return True
 
 
 # ---------------------------------------------------------------------------
