@@ -147,6 +147,8 @@ All settings are controlled through `settings.conf` in TOML format. All features
 | `fastcgi_cache_inactive` | `60m` | FastCGI cache inactive timeout |
 | `fastcgi_cache_valid` | `60m` | FastCGI cache validity period |
 | `client_max_body_size` | `200m` | Maximum upload and request body size |
+| `gzip_types` | `text/plain application/xml text/css text/javascript application/javascript` | Server-level `gzip_types` list in site vhosts (space-separated string or TOML list of MIME types). Enhance writes `gzip_types` inside each `server {}`, which overrides any `http {}` setting in `conf.d` and omits `application/json` and `image/svg+xml`. Empty/omitted keeps Enhance's default (and restores it on `cleanup`); `text/html` is skipped automatically because Nginx always compresses it |
+| `gzip_vary` | `false` | Write `gzip_vary on;` in `conf.d/webservertune-enhance.conf` (so compressed responses send `Vary: Accept-Encoding`; skipped if `gzip_vary` is already set in `http {}` or in another `conf.d` file) |
 
 ### Nginx FastCGI Cache Clear
 
