@@ -323,6 +323,7 @@ def _run_locked(config, logger):
         changed |= apply_logging_features(config, logger)
         changed |= apply_fastcgi_cache_settings(config, logger)
         changed |= apply_client_max_body_size(config, logger)
+        changed |= apply_gzip_types(config, logger)
     except Exception as e:
         logger.error(f"Run aborted: {e}")
         _changes = None
@@ -705,21 +706,27 @@ def _http_conf_loaded(directives):
     return False
 
 
-def _http_tokens_set(directives):
-    """True if server_tokens is already set in http {}, in nginx.conf or in
+def _http_directive_set(directives, name):
+    """True if `name` is already set in http {}, in nginx.conf or in
     someone else's conf.d file. nginx refuses a second one."""
-    if any(d.name == "server_tokens" and d.ctx == ("http",) for d in directives):
+    if any(d.name == name and d.ctx == ("http",) for d in directives):
         return True
     own = _http_conf_path()
     for f in own.parent.glob("*.conf"):
         if f == own:
             continue
         try:
-            if any(d.name == "server_tokens" and d.ctx == () for d in _nginxconf().parse(f.read_text())):
+            if any(d.name == name and d.ctx == () for d in _nginxconf().parse(f.read_text())):
                 return True
         except Exception:
             continue
     return False
+
+
+def _http_tokens_set(directives):
+    """True if server_tokens is already set in http {}, in nginx.conf or in
+    someone else's conf.d file. nginx refuses a second one."""
+    return _http_directive_set(directives, "server_tokens")
 
 
 def apply_nginx_conf(config, logger):
@@ -730,8 +737,9 @@ def apply_nginx_conf(config, logger):
     http context: quic_gso on, quic_retry on (no ssl_early_data, since
     TLS 1.3 0-RTT is replayable without application-level 425 handling and
     cannot be turned off per SNI vhost), server_tokens off (when
-    server_hardening is on, so default_server hides the version too), and the
-    include of overrides/xmlrpc-jetpack-http.conf.
+    server_hardening is on, so default_server hides the version too),
+    gzip_vary on (when gzip_vary is on), and the include of
+    overrides/xmlrpc-jetpack-http.conf.
     These go in conf.d/webservertune-enhance.conf: Enhance's nginx package
     replaces nginx.conf on every update, and without the Jetpack include the
     vhosts use an unknown variable, so nginx would not start again. Only if
@@ -748,6 +756,7 @@ def apply_nginx_conf(config, logger):
     features  = config.get("nginx", {}).get("features", {})
     effective = features.get("quic_directives_enable", False) and features.get("http3_enable", False)
     hardening = bool(features.get("server_hardening", False))
+    gzip_vary = bool(features.get("gzip_vary", False))
     jetpack   = _xmlrpc_jetpack_on(features)
 
     try:
@@ -782,6 +791,10 @@ def apply_nginx_conf(config, logger):
     if hardening and not _http_tokens_set(directives):
         http_lines.append("server_tokens off;")
         add_server_tokens = True
+    add_gzip_vary = False
+    if gzip_vary and not _http_directive_set(directives, "gzip_vary"):
+        http_lines.append("gzip_vary on;")
+        add_gzip_vary = True
     if jetpack:
         http_lines.append(f"include {OVERRIDES}/xmlrpc-jetpack-http.conf;")
 
@@ -818,6 +831,8 @@ def apply_nginx_conf(config, logger):
         logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add the Jetpack IP list")
     if add_server_tokens and not in_conf_d and not http_inserted:
         logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add server_tokens off")
+    if add_gzip_vary and not in_conf_d and not http_inserted:
+        logger.error("apply_nginx_conf: no 'http {' line in nginx.conf, cannot add gzip_vary on")
 
     new_content = "".join(result)
 
@@ -842,9 +857,10 @@ def apply_nginx_conf(config, logger):
 
     quic = "enabled" if effective else "disabled"
     tok  = "off" if add_server_tokens else "unchanged"
+    gv   = "on" if add_gzip_vary else "unchanged"
     jp   = "enabled" if jetpack else "disabled"
     where = f"nginx.conf and {http_conf}" if in_conf_d else "nginx.conf"
-    logger.warning(f"apply_nginx_conf: quic directives {quic}, server_tokens {tok}, Jetpack xmlrpc IP list {jp} — updated {where}")
+    logger.warning(f"apply_nginx_conf: quic directives {quic}, server_tokens {tok}, gzip_vary {gv}, Jetpack xmlrpc IP list {jp} — updated {where}")
     return True
 
 
@@ -2189,7 +2205,113 @@ def apply_client_max_body_size(config, logger):
 
 
 # ---------------------------------------------------------------------------
-# Cleanup — insert after apply_client_max_body_size(), before _site_confs()
+# apply_gzip_types
+# ---------------------------------------------------------------------------
+
+# Enhance's default vhost gzip_types list; used when gzip_types is unset/empty
+# and restored on cleanup().
+DEFAULT_GZIP_TYPES = "text/plain application/xml text/css text/javascript application/javascript"
+_MIME_TYPE_RE      = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$")
+
+
+def _parse_gzip_types(raw, logger):
+    """Validate and normalise gzip_types (string or list of MIME types).
+    Returns a deduplicated list of tokens, or None on invalid input."""
+    if raw is None or raw == "" or raw == []:
+        return DEFAULT_GZIP_TYPES.split()
+
+    if isinstance(raw, str):
+        tokens = raw.split()
+    elif isinstance(raw, (list, tuple)):
+        tokens = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip() or any(c.isspace() for c in item):
+                logger.error(f"gzip_types: invalid entry {item!r}, skipping")
+                return None
+            tokens.append(item)
+    else:
+        logger.error(f"gzip_types: expected string or list of MIME types, got {type(raw).__name__}")
+        return None
+
+    out, seen = [], set()
+    for tok in tokens:
+        low = tok.lower()
+        if low == "text/html":
+            logger.warning("gzip_types: skipping 'text/html' (always compressed by nginx)")
+            continue
+        if tok != "*" and not _MIME_TYPE_RE.match(tok):
+            logger.error(f"gzip_types: invalid MIME type {tok!r}, skipping")
+            return None
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+
+    if not out:
+        logger.error("gzip_types: no valid MIME types remaining after filtering, skipping")
+        return None
+    return out
+
+
+def apply_gzip_types(config, logger):
+    """
+    Set the server-level gzip_types directive across all site vhost confs
+    (excluding 000-* control panel confs and default.conf).
+    Enhance writes gzip_types inside each server {}, which overrides any
+    http-level gzip_types in conf.d; rewriting it in place keeps custom types
+    such as application/json and image/svg+xml across vhost regenerations.
+    """
+    features     = config.get("nginx", {}).get("features", {})
+    target_types = _parse_gzip_types(features.get("gzip_types"), logger)
+    if target_types is None:
+        return False
+
+    replacement = f"gzip_types {' '.join(target_types)};"
+    conf_files  = [f for f in _site_confs() if f.name != "default.conf"]
+    any_changed = False
+
+    for cf in conf_files:
+        filename = cf.name
+        try:
+            text = cf.read_text()
+        except Exception as e:
+            logger.error(f"Failed to read {filename}: {e}")
+            continue
+
+        try:
+            directives = _nginxconf().parse(text)
+        except Exception as e:
+            logger.error(f"gzip_types: failed to parse {filename}: {e}")
+            continue
+
+        matches = [
+            d for d in directives
+            if d.name == "gzip_types" and d.ctx == ("server",) and d.term == ";"
+        ]
+        if not matches:
+            continue
+
+        if all(d.args == target_types for d in matches):
+            continue
+
+        new_text = text
+        for d in reversed(matches):
+            new_text = new_text[:d.start] + replacement + new_text[d.end:]
+
+        if new_text == text:
+            continue
+
+        try:
+            _write(cf, new_text)
+            logger.warning(f"gzip_types: updated — {filename}")
+            any_changed = True
+        except Exception as e:
+            logger.error(f"Failed to write {filename}: {e}")
+
+    return any_changed
+
+
+# ---------------------------------------------------------------------------
+# Cleanup — insert after apply_gzip_types(), before _site_confs()
 # ---------------------------------------------------------------------------
 
 def cleanup(logger):
@@ -2209,6 +2331,7 @@ def _cleanup_locked(logger):
     apply_logging_features(      {}, logger)
     apply_fastcgi_cache_settings({}, logger)
     apply_client_max_body_size(  {}, logger)
+    apply_gzip_types(            {}, logger)
     logger.warning("nginxtune cleanup: complete")
 
 

@@ -36,6 +36,8 @@ woo_bot_allow_domains     = []
 fastcgi_cache_inactive    = "60m"
 fastcgi_cache_valid       = "60m"
 client_max_body_size      = "200m"
+gzip_types                = "text/plain application/xml text/css text/javascript application/javascript"
+gzip_vary                 = false
 [nginx-fastcgiclear]
 enabled = false
 [nginx-cacheexclude]
